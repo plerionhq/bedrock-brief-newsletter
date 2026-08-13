@@ -196,7 +196,7 @@ class BedrockBriefStack(Stack):
             code=_lambda.Code.from_asset("lambda/generate_fresh_cut"),
             role=lambda_role,
             memory_size=512,
-            timeout=cdk.Duration.seconds(60),
+            timeout=cdk.Duration.seconds(120),
             layers=[dependencies_layer],
             environment={
                 "POWERTOOLS_SERVICE_NAME": "bedrock-brief",
