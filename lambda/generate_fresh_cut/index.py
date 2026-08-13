@@ -7,7 +7,9 @@ import boto3
 import os
 import requests
 import feedparser
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from botocore.config import Config
 from botocore.exceptions import ClientError
 from typing import Dict, Any, List, Optional
 from pathlib import Path
@@ -22,8 +24,17 @@ BEDROCK_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "anthropic.claude-3-sonnet
 SEARCH_API_KEY = get_secret("SEARCH_API_KEY")
 YOUTUBE_API_KEY = get_secret("YOUTUBE_API_KEY")
 
+# Most announcements we summarise and publish in one issue.
+MAX_ANNOUNCEMENTS = 10
 
-
+# Every outbound call is bounded, so no single slow dependency can consume the
+# whole Lambda budget.
+RSS_TIMEOUT_SECONDS = 15
+_bedrock = boto3.client(
+    "bedrock-runtime",
+    region_name="us-east-1",
+    config=Config(read_timeout=30, connect_timeout=5, retries={"max_attempts": 2}),
+)
 
 
 def fetch_aws_announcements(cutoff_date: datetime) -> List[Dict[str, Any]]:
@@ -38,12 +49,16 @@ def fetch_aws_announcements(cutoff_date: datetime) -> List[Dict[str, Any]]:
     """
     # AWS RSS feed for recent announcements
     rss_url = "https://aws.amazon.com/about-aws/whats-new/recent/feed/"
-    
+
     try:
-        # Parse the RSS feed
-        feed = feedparser.parse(rss_url)
-        announcements = []
-        
+        response = requests.get(rss_url, timeout=RSS_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        feed = feedparser.parse(response.content)
+        print(f"Fetched {len(feed.entries)} entries from the AWS feed")
+
+        # Select first, summarise second. Summarising every match and then
+        # truncating burned Bedrock calls on items we never publish.
+        selected = []
         for entry in feed.entries:
             # Parse the publication date and make it timezone-aware
             if hasattr(entry, 'published_parsed'):
@@ -53,26 +68,37 @@ def fetch_aws_announcements(cutoff_date: datetime) -> List[Dict[str, Any]]:
                 pub_date = pub_date.replace(tzinfo=timezone.utc)
             else:
                 pub_date = None
-            
+
             # Filter by cutoff date if provided
             if cutoff_date and pub_date and pub_date < cutoff_date:
                 continue
-            
+
             # Check if the announcement is related to AI services
             if is_ai_related(entry.title, entry.description):
-                # Generate summary using Claude
-                summary = generate_announcement_summary(entry.title, entry.description)
-                
-                announcement = {
-                    "title": entry.title,
-                    "content": summary,
-                    "url": entry.link,
-                    "published_date": pub_date.isoformat() if pub_date else None
-                }
-                announcements.append(announcement)
-        
-        return announcements[:10]  # Limit to 10 most recent AI-related announcements
-        
+                selected.append((entry, pub_date))
+
+            if len(selected) == MAX_ANNOUNCEMENTS:
+                break
+
+        print(f"Summarising {len(selected)} AI-related announcements")
+        with ThreadPoolExecutor(max_workers=MAX_ANNOUNCEMENTS) as pool:
+            summaries = list(pool.map(
+                lambda item: generate_announcement_summary(
+                    item[0].title, item[0].description
+                ),
+                selected,
+            ))
+
+        return [
+            {
+                "title": entry.title,
+                "content": summary,
+                "url": entry.link,
+                "published_date": pub_date.isoformat() if pub_date else None,
+            }
+            for (entry, pub_date), summary in zip(selected, summaries)
+        ]
+
     except Exception as e:
         print(f"Error fetching AWS announcements: {e}")
         return []
@@ -90,9 +116,6 @@ def generate_announcement_summary(title: str, description: str) -> str:
         Generated summary
     """
     try:
-        # Initialize Bedrock client
-        bedrock = boto3.client('bedrock-runtime', region_name='us-east-1')
-        
         # Prepare the user prompt
         user_prompt = f"""Write a one sentence summary of this news item. Make sure you include the most important technical detail. Make it enticing to click and clear why someone should click. Ensure it's clear why the reader should care without using marketing/corporate speak. Avoid jargon and make it understandable by an entry level developer. Avoid "now supports" and "has added" language. Do not sound like an AWS salesperson.
 Do not include any intro, explanation, or preamble.
@@ -115,7 +138,7 @@ Summary:"""
         })
         
         # Make the API call
-        response = bedrock.invoke_model(
+        response = _bedrock.invoke_model(
             body=body,
             modelId=BEDROCK_MODEL_ID
         )
