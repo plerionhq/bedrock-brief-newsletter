@@ -1,0 +1,417 @@
+"""
+Regression tests for the failures that actually reached production.
+
+Each test names the incident it reproduces. They fail against the code as it
+was before the fix, which is the only reason to keep them.
+"""
+
+import io
+import sys
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import harness  # noqa: E402
+from botocore.exceptions import ClientError  # noqa: E402
+
+intro = harness.load("generate_introduction")
+quarry = harness.load("generate_the_quarry")
+fresh_cut = harness.load("generate_fresh_cut")
+assemble = harness.load("assemble_newsletter")
+publish = harness.load("publish_ghost_post")
+
+
+class Response:
+    def __init__(self, url, text="<html></html>", status=200, payload=None):
+        self.url = url
+        self.text = text
+        self.content = text.encode()
+        self.status_code = status
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise harness.REQUESTS.exceptions.RequestException(str(self.status_code))
+
+
+def search_payload(links):
+    return {"organic_results": [{"link": u, "title": f"search title {i}"}
+                                for i, u in enumerate(links)]}
+
+
+class SearchStub:
+    """Stands in for requests.get across both the search API and article hosts."""
+
+    def __init__(self, links, failing=()):
+        self.links = links
+        self.failing = set(failing)
+        self.fetched = []
+
+    def __call__(self, url, **kwargs):
+        if "searchapi.io" in url:
+            return Response(url, payload=search_payload(self.links))
+        self.fetched.append(url)
+        if url in self.failing:
+            raise harness.REQUESTS.exceptions.RequestException("Read timed out")
+        # Article hosts redirect from the Google link to the real URL.
+        return Response(url.replace("https://www.google.com/goto?url=", "https://real."))
+
+
+class IntroductionArticleFetch(unittest.TestCase):
+    """2026-08-26 and 2026-09-02: one stalled host timed out the whole section."""
+
+    def setUp(self):
+        self._get = harness.REQUESTS.get
+        self._key = intro.SEARCH_API_KEY
+        intro.SEARCH_API_KEY = "test-key"
+
+    def tearDown(self):
+        harness.REQUESTS.get = self._get
+        intro.SEARCH_API_KEY = self._key
+
+    def test_one_dead_host_does_not_lose_the_section(self):
+        links = [f"https://host{i}.example/a" for i in range(8)]
+        stub = SearchStub(links, failing={links[0], links[3]})
+        harness.REQUESTS.get = stub
+
+        articles = intro.get_news_articles()
+
+        self.assertEqual(len(articles), intro.MAX_ARTICLES)
+        self.assertNotIn(links[0], [a["link"] for a in articles])
+        self.assertEqual(len(stub.fetched), 8, "all candidates must be attempted")
+
+    def test_every_candidate_failing_yields_nothing_rather_than_hanging(self):
+        links = [f"https://host{i}.example/a" for i in range(8)]
+        harness.REQUESTS.get = SearchStub(links, failing=set(links))
+        self.assertEqual(intro.get_news_articles(), [])
+
+    def test_article_fetch_is_bounded(self):
+        """An unbounded fetch is what let one host consume the whole budget."""
+        seen = {}
+
+        def capture(url, **kwargs):
+            seen[url] = kwargs
+            return Response(url, payload=search_payload(["https://a.example/x"]))
+
+        harness.REQUESTS.get = capture
+        intro.fetch_article_html("https://a.example/x")
+        self.assertEqual(seen["https://a.example/x"]["timeout"], intro.ARTICLE_TIMEOUT_SECONDS)
+
+    def test_search_call_is_bounded(self):
+        seen = {}
+
+        def capture(url, **kwargs):
+            seen.update(kwargs)
+            return Response(url, payload=search_payload([]))
+
+        harness.REQUESTS.get = capture
+        intro.fetch_aws_ai_news("k")
+        self.assertEqual(seen["timeout"], intro.SEARCH_TIMEOUT_SECONDS)
+
+
+class IntroductionLinks(unittest.TestCase):
+    """Published 2026-09-03 draft linked to google.com/goto redirectors."""
+
+    def setUp(self):
+        self._get = harness.REQUESTS.get
+        self._key = intro.SEARCH_API_KEY
+        intro.SEARCH_API_KEY = "test-key"
+
+    def tearDown(self):
+        harness.REQUESTS.get = self._get
+        intro.SEARCH_API_KEY = self._key
+
+    def test_link_is_the_resolved_url_not_the_redirector(self):
+        links = [f"https://www.google.com/goto?url=OPAQUE{i}" for i in range(8)]
+        harness.REQUESTS.get = SearchStub(links)
+
+        articles = intro.get_news_articles()
+
+        self.assertTrue(articles)
+        for article in articles:
+            self.assertNotIn("google.com/goto", article["link"])
+            self.assertTrue(article["link"].startswith("https://real."))
+
+    def test_parser_is_given_the_resolved_url(self):
+        """Article() built with the redirector resolves canonical links wrongly."""
+        harness.ARTICLE.parsed.clear()
+        intro.parse_article("https://real.host/story", "<html></html>")
+        self.assertEqual(harness.ARTICLE.parsed[0][0], "https://real.host/story")
+
+    def test_parser_does_not_fetch_images(self):
+        """parse() otherwise requests every candidate image, 5s each, uncapped."""
+        harness.ARTICLE.parsed.clear()
+        intro.parse_article("https://real.host/story", "<html></html>")
+        self.assertIs(harness.ARTICLE.parsed[0][1]["fetch_images"], False)
+
+
+class IntroductionDeadlines(unittest.TestCase):
+    """The optional image stage must never cost the section."""
+
+    def test_refuses_bedrock_call_it_cannot_finish(self):
+        original = intro.get_news_articles
+        intro.get_news_articles = lambda: [{"title": "t", "text": "x", "link": "u"}]
+        try:
+            with self.assertRaises(Exception) as ctx:
+                intro.generate_introduction(
+                    datetime.now(timezone.utc),
+                    seconds_left=lambda: intro.BEDROCK_STAGE_BUDGET_SECONDS - 1,
+                )
+            self.assertIn("too little", str(ctx.exception))
+        finally:
+            intro.get_news_articles = original
+
+    def test_proceeds_when_budget_is_sufficient(self):
+        original_articles = intro.get_news_articles
+        original_send = intro.send_to_bedrock
+        intro.get_news_articles = lambda: [{"title": "t", "text": "x", "link": "u"}]
+        intro.send_to_bedrock = lambda articles: "the introduction"
+        try:
+            result = intro.generate_introduction(
+                datetime.now(timezone.utc),
+                seconds_left=lambda: intro.BEDROCK_STAGE_BUDGET_SECONDS + 1,
+            )
+            self.assertEqual(result, "the introduction")
+        finally:
+            intro.get_news_articles = original_articles
+            intro.send_to_bedrock = original_send
+
+    def _image_model_calls(self, seconds_left):
+        """Count Bedrock calls the image stage makes, not just what it returns.
+
+        Asserting only on the return value passes even with the guard removed,
+        because a failed attempt also returns None.
+        """
+        before = len(harness.BOTO3._clients)
+        key = intro.generate_feature_image_and_upload(
+            "a prompt", "bucket", "base", seconds_left=seconds_left
+        )
+        calls = sum(
+            len([c for c in rec.calls if c[0] == "invoke_model"])
+            for rec in harness.BOTO3._clients[before:]
+        )
+        return key, calls
+
+    def test_image_attempts_stop_when_time_runs_out(self):
+        key, calls = self._image_model_calls(lambda: intro.IMAGE_ATTEMPT_SECONDS - 1)
+        self.assertIsNone(key)
+        self.assertEqual(calls, 0, "must not call Bedrock when out of time")
+
+    def test_image_is_attempted_when_time_allows(self):
+        """Guards the other direction: the stage must not be dead code."""
+        _, calls = self._image_model_calls(lambda: intro.IMAGE_ATTEMPT_SECONDS * 10)
+        self.assertGreater(calls, 0, "image stage never ran with budget to spare")
+
+
+class AssemblePartialIssue(unittest.TestCase):
+    """A section failing cleanly must not publish a newsletter with a hole."""
+
+    def _s3_with(self, present):
+        def get_object(Bucket, Key):
+            if Key not in present:
+                raise ClientError(
+                    {"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject"
+                )
+            return {"Body": io.BytesIO(present[Key].encode())}
+
+        assemble._s3.responses["get_object"] = get_object
+
+    def test_missing_introduction_raises_instead_of_shipping_a_hole(self):
+        self._s3_with({
+            "fresh_cut_2026-09-09.md": "FRESH",
+            "the_quarry_2026-09-09.md": "QUARRY",
+            "core_sample_2026-09-09.md": "CORE",
+        })
+        with self.assertRaises(Exception) as ctx:
+            assemble.assemble_newsletter("bucket", "2026-09-09")
+        self.assertIn("introduction", str(ctx.exception))
+
+    def test_empty_section_counts_as_missing(self):
+        self._s3_with({
+            "introduction_2026-09-09.md": "   \n ",
+            "fresh_cut_2026-09-09.md": "FRESH",
+            "the_quarry_2026-09-09.md": "QUARRY",
+            "core_sample_2026-09-09.md": "CORE",
+        })
+        with self.assertRaises(Exception):
+            assemble.assemble_newsletter("bucket", "2026-09-09")
+
+    def test_complete_issue_assembles_in_order(self):
+        self._s3_with({
+            "introduction_2026-09-09.md": "INTRO",
+            "fresh_cut_2026-09-09.md": "FRESH",
+            "the_quarry_2026-09-09.md": "QUARRY",
+            "core_sample_2026-09-09.md": "CORE",
+        })
+        out = assemble.assemble_newsletter("bucket", "2026-09-09")
+        self.assertEqual(out, "INTRO\nFRESH\nQUARRY\nCORE")
+
+
+class QuarryFeaturedPost(unittest.TestCase):
+    """Published issues showed '[Read blog →]()' and 19 bare links."""
+
+    def _posts(self, n):
+        return [
+            {
+                "title": f"Post {i}",
+                "link": f"https://aws.example/post-{i}",
+                "author": "a",
+                "description": "d",
+                "published_date": datetime(2026, 9, 1, tzinfo=timezone.utc),
+            }
+            for i in range(n)
+        ]
+
+    def setUp(self):
+        self._analyze = quarry.analyze_posts_with_bedrock
+        self._summary = quarry.generate_blog_summary
+        self._fetch = quarry.fetch_aws_ml_blog_posts
+        quarry.generate_blog_summary = lambda p: "a summary"
+
+    def tearDown(self):
+        quarry.analyze_posts_with_bedrock = self._analyze
+        quarry.generate_blog_summary = self._summary
+        quarry.fetch_aws_ml_blog_posts = self._fetch
+
+    def test_featured_post_exposes_url_for_the_template(self):
+        posts = self._posts(3)
+        quarry.analyze_posts_with_bedrock = lambda p: posts[1]
+        featured = quarry.get_featured_blog(posts)
+        self.assertEqual(featured["url"], "https://aws.example/post-1")
+
+    def test_featured_post_is_not_repeated_in_more_posts(self):
+        posts = self._posts(8)
+        quarry.analyze_posts_with_bedrock = lambda p: posts[1]
+        quarry.fetch_aws_ml_blog_posts = lambda cutoff: posts
+        content = quarry.get_the_quarry_content(datetime.now(timezone.utc))
+        urls = [b["url"] for b in content["other_blogs"]]
+        self.assertNotIn(content["featured_blog"]["url"], urls)
+
+    def test_other_posts_are_capped(self):
+        posts = self._posts(20)
+        quarry.analyze_posts_with_bedrock = lambda p: posts[0]
+        quarry.fetch_aws_ml_blog_posts = lambda cutoff: posts
+        content = quarry.get_the_quarry_content(datetime.now(timezone.utc))
+        self.assertEqual(len(content["other_blogs"]), quarry.MAX_OTHER_BLOGS)
+
+
+class FreshCutDuplicates(unittest.TestCase):
+    """The 2026-09-03 issue carried the same launch twice, back to back."""
+
+    def test_same_launch_in_govcloud_is_dropped(self):
+        first = "Anthropic's Claude Fable 5.1 now available in Amazon Bedrock"
+        second = first + " in AWS GovCloud (US)"
+        seen = [fresh_cut.re.sub(r"[^a-z0-9 ]", "", first.lower())]
+        self.assertTrue(fresh_cut.is_duplicate_title(second, seen))
+
+    def test_distinct_launches_for_one_service_are_kept(self):
+        a = "Amazon Quick adds tool settings and MCP sync"
+        b = "Amazon Quick generates custom apps from natural language"
+        seen = [fresh_cut.re.sub(r"[^a-z0-9 ]", "", a.lower())]
+        self.assertFalse(fresh_cut.is_duplicate_title(b, seen))
+
+    def test_unrelated_announcements_are_kept(self):
+        seen = [fresh_cut.re.sub(r"[^a-z0-9 ]", "", "AWS Config supports 60 new resource types".lower())]
+        self.assertFalse(
+            fresh_cut.is_duplicate_title("AWS Lambda SnapStart now supports container images", seen)
+        )
+
+    def test_first_announcement_is_never_a_duplicate(self):
+        self.assertFalse(fresh_cut.is_duplicate_title("anything at all", []))
+
+    def test_selection_actually_applies_the_dedupe(self):
+        """The helper being correct is worthless if the feed loop never calls it.
+
+        This drives fetch_aws_announcements end to end, so removing the call
+        from the selection loop fails here.
+        """
+        base = "Anthropic's Claude Fable 5.1 now available in Amazon Bedrock"
+        titles = [
+            base,
+            base + " in AWS GovCloud (US)",
+            "Amazon Bedrock adds web search grounding for OpenAI GPT models",
+            "Amazon SageMaker AI introduces notebook CI/CD manifests",
+        ]
+        entries = [
+            type("Entry", (), {
+                "title": t,
+                "description": "An Amazon Bedrock AI announcement.",
+                "link": f"https://aws.example/{i}",
+                "published_parsed": (2026, 9, 3, 12, 0, 0, 0, 0, 0),
+            })()
+            for i, t in enumerate(titles)
+        ]
+
+        original_get = harness.REQUESTS.get
+        original_parse = fresh_cut.feedparser.parse
+        original_summary = fresh_cut.generate_announcement_summary
+        harness.REQUESTS.get = lambda *a, **k: Response("rss", text="")
+        fresh_cut.feedparser.parse = lambda content: type("F", (), {"entries": entries})()
+        fresh_cut.generate_announcement_summary = lambda title, desc: "summary"
+        try:
+            got = fresh_cut.fetch_aws_announcements(
+                datetime(2026, 9, 1, tzinfo=timezone.utc)
+            )
+        finally:
+            harness.REQUESTS.get = original_get
+            fresh_cut.feedparser.parse = original_parse
+            fresh_cut.generate_announcement_summary = original_summary
+
+        selected = [a["title"] for a in got]
+        self.assertIn(base, selected)
+        self.assertNotIn(base + " in AWS GovCloud (US)", selected)
+        self.assertIn("Amazon Bedrock adds web search grounding for OpenAI GPT models", selected)
+
+
+class PublishFeatureImage(unittest.TestCase):
+    """The image is optional at generation, so it must be optional at publish."""
+
+    def setUp(self):
+        # Secrets come from SSM at runtime; supply a well-formed pair so the
+        # JWT step does not fail for an unrelated reason.
+        self._url, self._key = publish.GHOST_URL, publish.GHOST_API_KEY
+        publish.GHOST_URL = "https://ghost.example"
+        publish.GHOST_API_KEY = "kid123:deadbeef"
+
+    def tearDown(self):
+        publish.GHOST_URL, publish.GHOST_API_KEY = self._url, self._key
+        publish._s3.errors.pop("get_object", None)
+        publish._s3.responses.pop("get_object", None)
+
+    def test_missing_image_returns_none_rather_than_raising(self):
+        publish._s3.errors["get_object"] = ClientError(
+            {"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject"
+        )
+        self.assertIsNone(publish.upload_feature_image("bucket", "2026-09-09"))
+
+    def test_ghost_rejecting_the_image_returns_none(self):
+        publish._s3.responses["get_object"] = lambda **kw: {"Body": io.BytesIO(b"png")}
+        original = harness.REQUESTS.post
+        harness.REQUESTS.post = lambda *a, **k: Response("u", status=500)
+        try:
+            self.assertIsNone(publish.upload_feature_image("bucket", "2026-09-09"))
+        finally:
+            harness.REQUESTS.post = original
+
+    def test_successful_upload_returns_the_ghost_url(self):
+        publish._s3.responses["get_object"] = lambda **kw: {"Body": io.BytesIO(b"png")}
+        original = harness.REQUESTS.post
+        harness.REQUESTS.post = lambda *a, **k: Response(
+            "u", status=201, payload={"images": [{"url": "https://ghost.example/i.png"}]}
+        )
+        try:
+            self.assertEqual(
+                publish.upload_feature_image("bucket", "2026-09-09"),
+                "https://ghost.example/i.png",
+            )
+        finally:
+            harness.REQUESTS.post = original
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
