@@ -7,7 +7,9 @@ import boto3
 import os
 import requests
 import feedparser
+import re
 from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 from datetime import datetime, timezone
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -27,13 +29,37 @@ YOUTUBE_API_KEY = get_secret("YOUTUBE_API_KEY")
 # Most announcements we summarise and publish in one issue.
 MAX_ANNOUNCEMENTS = 10
 
+# Two announcements about one launch (say, a model, then the same model in
+# GovCloud) have different URLs but near-identical titles. Above this title
+# similarity we keep only the first.
+TITLE_SIMILARITY_LIMIT = 0.75
+
+
+def is_duplicate_title(title: str, seen: List[str]) -> bool:
+    """True when an equivalent announcement was already selected."""
+    normalised = re.sub(r"[^a-z0-9 ]", "", title.lower())
+    return any(
+        SequenceMatcher(None, normalised, other).ratio() > TITLE_SIMILARITY_LIMIT
+        for other in seen
+    )
+
 # Every outbound call is bounded, so no single slow dependency can consume the
 # whole Lambda budget.
 RSS_TIMEOUT_SECONDS = 15
 _bedrock = boto3.client(
     "bedrock-runtime",
     region_name="us-east-1",
-    config=Config(read_timeout=30, connect_timeout=5, retries={"max_attempts": 2}),
+    # total_max_attempts, not max_attempts: botocore reads the latter as the
+    # number of retries, so max_attempts=2 would allow three 30s calls.
+    config=Config(
+        read_timeout=30, connect_timeout=5, retries={"total_max_attempts": 2}
+    ),
+)
+_s3 = boto3.client(
+    "s3",
+    config=Config(
+        read_timeout=10, connect_timeout=5, retries={"total_max_attempts": 2}
+    ),
 )
 
 
@@ -59,6 +85,7 @@ def fetch_aws_announcements(cutoff_date: datetime) -> List[Dict[str, Any]]:
         # Select first, summarise second. Summarising every match and then
         # truncating burned Bedrock calls on items we never publish.
         selected = []
+        seen_titles = []
         for entry in feed.entries:
             # Parse the publication date and make it timezone-aware
             if hasattr(entry, 'published_parsed'):
@@ -75,6 +102,10 @@ def fetch_aws_announcements(cutoff_date: datetime) -> List[Dict[str, Any]]:
 
             # Check if the announcement is related to AI services
             if is_ai_related(entry.title, entry.description):
+                if is_duplicate_title(entry.title, seen_titles):
+                    print(f"Skipping near-duplicate announcement: {entry.title}")
+                    continue
+                seen_titles.append(re.sub(r"[^a-z0-9 ]", "", entry.title.lower()))
                 selected.append((entry, pub_date))
 
             if len(selected) == MAX_ANNOUNCEMENTS:
@@ -218,7 +249,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             raise ValueError("CONTENT_BUCKET_NAME environment variable is required")
         
         # Create S3 client
-        s3_client = boto3.client('s3')
+        s3_client = _s3
         
         # Generate filename based on template name and date
         date_str = cutoff_date.strftime("%Y-%m-%d")
@@ -265,6 +296,10 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     except Exception as e:
         # Error response in same format
         error_text = f"Error occurred while generating fresh cut: {str(e)}"
+        # The agent contract requires a well-formed response, so this
+        # handler cannot raise. Emit a marker instead: a log metric
+        # filter alarms on it, otherwise the failure is invisible.
+        print(f"BEDROCK_BRIEF_SECTION_FAILURE generate_fresh_cut: {str(e)}")
         
         response_body = {
             'TEXT': {

@@ -19,7 +19,17 @@ except ImportError:
     raise ImportError("PyJWT is required for Ghost integration")
 
 # Resolve secrets from SSM Parameter Store at runtime (see utils.get_secret).
+from botocore.config import Config
 from utils import get_secret
+
+# The Lambda budget is 60s, so no single call may be allowed to spend all of it.
+GHOST_TIMEOUT_SECONDS = 15
+_s3 = boto3.client(
+    "s3",
+    config=Config(
+        read_timeout=10, connect_timeout=5, retries={"total_max_attempts": 2}
+    ),
+)
 
 GHOST_URL = get_secret("GHOST_URL") or None
 GHOST_API_KEY = get_secret("GHOST_ADMIN_API_KEY") or None
@@ -134,7 +144,7 @@ def create_and_schedule_post(title: str, content: str, ghost_url: str, admin_api
         
         # Step 1: Create the draft post
         create_url = f"{ghost_url}/ghost/api/admin/posts/"
-        response = requests.post(create_url, headers=headers, json=post_data)
+        response = requests.post(create_url, headers=headers, json=post_data, timeout=GHOST_TIMEOUT_SECONDS)
         
         if response.status_code != 201:
             print(f"Failed to create Ghost post. Status code: {response.status_code}")
@@ -166,7 +176,7 @@ def create_and_schedule_post(title: str, content: str, ghost_url: str, admin_api
                 }]
             }
             update_url = f"{ghost_url}/ghost/api/admin/posts/{post_id}/"
-            update_response = requests.put(update_url, headers=update_headers, json=update_data)
+            update_response = requests.put(update_url, headers=update_headers, json=update_data, timeout=GHOST_TIMEOUT_SECONDS)
             if update_response.status_code != 200:
                 print(f"Failed to update Ghost post with feature image. Status: {update_response.status_code}")
                 print(f"Response: {update_response.text}")
@@ -227,7 +237,7 @@ def create_and_schedule_post(title: str, content: str, ghost_url: str, admin_api
         
         # Schedule the post using PUT with newsletter parameters for email sending
         schedule_url = f"{ghost_url}/ghost/api/admin/posts/{post_id}/?newsletter=default-newsletter&email_segment=all"
-        schedule_response = requests.put(schedule_url, headers=headers, json=schedule_data)
+        schedule_response = requests.put(schedule_url, headers=headers, json=schedule_data, timeout=GHOST_TIMEOUT_SECONDS)
         
         if schedule_response.status_code != 200:
             print(f"Failed to schedule Ghost post. Status code: {schedule_response.status_code}")
@@ -296,6 +306,46 @@ def publish_ghost_post(title: str, content: str) -> Dict[str, Any]:
     }
 
 
+def upload_feature_image(bucket_name: str, date_str: str) -> Optional[str]:
+    """
+    Upload the generated feature image to Ghost.
+
+    Returns the Ghost image URL, or None when there is no usable image. The
+    image is optional: the issue publishes without it rather than not at all.
+    """
+    image_key = f"introduction_{date_str}_feature.png"
+    try:
+        data = _s3.get_object(Bucket=bucket_name, Key=image_key)['Body'].read()
+    except Exception as e:
+        print(f"No feature image at s3://{bucket_name}/{image_key}: {e}")
+        return None
+
+    try:
+        upload_resp = requests.post(
+            f"{GHOST_URL}/ghost/api/admin/images/upload/",
+            headers={
+                'Authorization': f'Ghost {create_jwt_token(GHOST_API_KEY)}',
+                'Accept-Version': 'v5.0',
+            },
+            files={'file': (image_key, data, 'image/png')},
+            timeout=GHOST_TIMEOUT_SECONDS,
+        )
+        if upload_resp.status_code != 201:
+            print(f"Ghost feature image upload failed: {upload_resp.status_code} {upload_resp.text}")
+            return None
+
+        feature_image_url = upload_resp.json().get('images', [{}])[0].get('url')
+        if not feature_image_url:
+            print("Ghost returned no URL for the uploaded feature image")
+            return None
+    except Exception as e:
+        print(f"Error uploading feature image to Ghost: {e}")
+        return None
+
+    print(f"Uploaded feature image to Ghost: {feature_image_url}")
+    return feature_image_url
+
+
 def read_newsletter_from_s3(bucket_name: str, date_str: str) -> str:
     """
     Read the newsletter content from S3 bucket.
@@ -311,7 +361,7 @@ def read_newsletter_from_s3(bucket_name: str, date_str: str) -> str:
         Exception: If newsletter content cannot be read from S3
     """
     try:
-        s3_client = boto3.client('s3')
+        s3_client = _s3
         
         # Look for newsletter_{date}.md in the bucket
         filename = f"newsletter_{date_str}.md"
@@ -358,38 +408,11 @@ def publish_newsletter_to_ghost(title: str, cutoff_date: datetime) -> Dict[str, 
     # Read newsletter content from S3
     newsletter_content = read_newsletter_from_s3(bucket_name, date_str)
 
-    # Upload today's feature image first (assume PNG) — required
-    s3 = boto3.client('s3')
-    image_key = f"introduction_{date_str}_feature.png"
-    # Ensure it exists in S3
-    try:
-        s3.head_object(Bucket=bucket_name, Key=image_key)
-    except Exception:
-        raise Exception(f"Required feature image not found in S3: s3://{bucket_name}/{image_key}")
+    # Upload today's feature image (assume PNG). The introduction Lambda skips
+    # the image when it runs short of time, so a missing or unusable image must
+    # cost the image only. Failing here would throw away a finished issue.
+    feature_image_url = upload_feature_image(bucket_name, date_str)
 
-    # Download and upload to Ghost Images API
-    obj = s3.get_object(Bucket=bucket_name, Key=image_key)
-    data = obj['Body'].read()
-    jwt_token = create_jwt_token(GHOST_API_KEY)
-    upload_headers = {
-        'Authorization': f'Ghost {jwt_token}',
-        'Accept-Version': 'v5.0'
-    }
-    files = {
-        'file': (image_key, data, 'image/png')
-    }
-    upload_url = f"{GHOST_URL}/ghost/api/admin/images/upload/"
-    upload_resp = requests.post(upload_url, headers=upload_headers, files=files)
-    if upload_resp.status_code != 201:
-        raise Exception(f"Ghost feature image upload failed: {upload_resp.status_code} {upload_resp.text}")
-
-    img_json = upload_resp.json()
-    feature_image_url = img_json.get('images', [{}])[0].get('url')
-    if not feature_image_url:
-        raise Exception("Ghost did not return an image URL for the uploaded feature image")
-    print(f"Uploaded feature image to Ghost: {feature_image_url}")
-
-    # Publish the post with required feature image URL
     return create_and_schedule_post(title, newsletter_content, GHOST_URL, GHOST_API_KEY, feature_image_url)
 
 
@@ -460,6 +483,10 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     except Exception as e:
         # Error response in same format
         error_text = f"Error occurred while publishing Ghost post: {str(e)}"
+        # The agent contract requires a well-formed response, so this
+        # handler cannot raise. Emit a marker instead: a log metric
+        # filter alarms on it, otherwise the failure is invisible.
+        print(f"BEDROCK_BRIEF_SECTION_FAILURE publish_ghost_post: {str(e)}")
         
         response_body = {
             'TEXT': {

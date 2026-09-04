@@ -6,8 +6,16 @@ import json
 import boto3
 import os
 from datetime import datetime, timezone
+from botocore.config import Config
 from botocore.exceptions import ClientError
 from typing import Dict, Any, List, Optional
+
+_s3 = boto3.client(
+    "s3",
+    config=Config(
+        read_timeout=10, connect_timeout=5, retries={"total_max_attempts": 2}
+    ),
+)
 
 
 def read_section_from_s3(bucket_name: str, section_name: str) -> Optional[str]:
@@ -22,8 +30,8 @@ def read_section_from_s3(bucket_name: str, section_name: str) -> Optional[str]:
         Section content as string, or None if not found
     """
     try:
-        s3_client = boto3.client('s3')
-        
+        s3_client = _s3
+
         response = s3_client.get_object(
             Bucket=bucket_name,
             Key=section_name
@@ -56,8 +64,8 @@ def list_section_files(bucket_name: str, date_str: str) -> List[str]:
         List of section filenames
     """
     try:
-        s3_client = boto3.client('s3')
-        
+        s3_client = _s3
+
         # List objects with the date prefix
         response = s3_client.list_objects_v2(
             Bucket=bucket_name,
@@ -101,19 +109,30 @@ def assemble_newsletter(bucket_name: str, date_str: str) -> str:
     ]
     
     newsletter_parts = []
-    
+    missing = []
+
     # Read and add each section in order
     for section in section_order:
         # Look for the section file with the date
         section_filename = f"{section}_{date_str}.md"
-        
+
         content = read_section_from_s3(bucket_name, section_filename)
-        if content:
+        if content and content.strip():
             newsletter_parts.append(content)
-    
+        else:
+            missing.append(section)
+
+    # Every section is required. Silently dropping one shipped an issue with a
+    # hole in it and told nobody.
+    if missing:
+        raise Exception(
+            f"Cannot assemble newsletter for {date_str}: missing sections: "
+            f"{', '.join(missing)}"
+        )
+
     # Combine all parts
     complete_newsletter = "\n".join(newsletter_parts)
-    
+
     return complete_newsletter
 
 
@@ -130,8 +149,8 @@ def save_newsletter_to_s3(bucket_name: str, date_str: str, newsletter_content: s
         True if successful, False otherwise
     """
     try:
-        s3_client = boto3.client('s3')
-        
+        s3_client = _s3
+
         # Save as newsletter_{date}.md
         filename = f"newsletter_{date_str}.md"
         s3_client.put_object(
@@ -223,6 +242,10 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     except Exception as e:
         # Error response in same format
         error_text = f"Error occurred while assembling newsletter: {str(e)}"
+        # The agent contract requires a well-formed response, so this
+        # handler cannot raise. Emit a marker instead: a log metric
+        # filter alarms on it, otherwise the failure is invisible.
+        print(f"BEDROCK_BRIEF_SECTION_FAILURE assemble_newsletter: {str(e)}")
         
         response_body = {
             'TEXT': {

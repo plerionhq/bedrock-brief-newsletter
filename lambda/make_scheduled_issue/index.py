@@ -8,6 +8,7 @@ import logging
 import time
 import os
 from datetime import datetime, timezone
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 # Configure logging
@@ -18,6 +19,19 @@ logger.setLevel(logging.INFO)
 AGENT_ID = os.environ.get("BEDROCK_AGENT_ID")
 ALIAS_ID = "TSTALIASID"
 REGION = "us-east-1"
+
+# InvokeAgent streams, and a slow action group leaves a long gap between chunks.
+# The botocore default of 60s is shorter than a single action group, so the
+# client gave up before the agent could report anything. Retries are off because
+# InvokeAgent is not idempotent; the agent does its own action-group retries.
+AGENT_RUNTIME_CONFIG = Config(
+    read_timeout=480, connect_timeout=10, retries={"total_max_attempts": 1}
+)
+# prepare_agent's wait loop counts only its own sleeps, so an unbounded polling
+# client could push the run past the Lambda timeout on its own.
+AGENT_CONTROL_CONFIG = Config(
+    read_timeout=15, connect_timeout=5, retries={"total_max_attempts": 3}
+)
 
 def prepare_agent(client, agent_id):
     """Prepare the latest version of the agent before running it"""
@@ -45,12 +59,15 @@ def prepare_agent(client, agent_id):
         if agent_status == 'PREPARING':
             logger.info("Waiting for agent to be prepared...")
             max_wait_time = 300  # 5 minutes
-            wait_time = 0
             check_interval = 10  # Check every 10 seconds
-            
-            while wait_time < max_wait_time:
+            # Measure elapsed wall clock, not the sum of our own sleeps. Each
+            # get_agent call also takes time, so counting sleeps understated
+            # how long this loop could really run.
+            deadline = time.monotonic() + max_wait_time
+
+            while time.monotonic() < deadline:
                 time.sleep(check_interval)
-                wait_time += check_interval
+                wait_time = int(max_wait_time - (deadline - time.monotonic()))
                 
                 # Check agent status
                 agent_response = client.get_agent(agentId=agent_id)
@@ -146,13 +163,15 @@ def handler(event, context):
         # Create Bedrock agent runtime client
         client = boto3.client(
             service_name="bedrock-agent-runtime",
-            region_name=REGION
+            region_name=REGION,
+            config=AGENT_RUNTIME_CONFIG,
         )
         
         # Create Bedrock agent client for preparation
         agent_client = boto3.client(
             service_name="bedrock-agent",
-            region_name=REGION
+            region_name=REGION,
+            config=AGENT_CONTROL_CONFIG,
         )
         
         # Prepare the latest version of the agent before running it.

@@ -15,6 +15,7 @@ from aws_cdk import (
     aws_sns_subscriptions as subscriptions,
     aws_cloudwatch as cloudwatch,
     aws_cloudwatch_actions as cw_actions,
+    aws_logs as logs,
 )
 from constructs import Construct
 from config import OWNER_EMAIL, SERVICE_OWNER_EMAIL, STAGE, BEDROCK_MODEL_ID, BEDROCK_FOUNDATION_MODEL_ID, BEDROCK_AGENT_ID, DAYS, SSM_PARAM_PREFIX, IMAGE_MODEL_ID, IMAGE_MODEL_REGION
@@ -175,8 +176,8 @@ class BedrockBriefStack(Stack):
             handler="index.handler",
             code=_lambda.Code.from_asset("lambda/generate_introduction"),
             role=lambda_role,
-            memory_size=512,
-            timeout=cdk.Duration.seconds(60),
+            memory_size=1769,  # one full vCPU; article parsing is CPU-bound
+            timeout=cdk.Duration.seconds(420),  # search 120 + fetch 50 + model 90 + S3, then a guarded image stage
             layers=[dependencies_layer],
             environment={
                 "POWERTOOLS_SERVICE_NAME": "bedrock-brief",
@@ -196,7 +197,7 @@ class BedrockBriefStack(Stack):
             code=_lambda.Code.from_asset("lambda/generate_fresh_cut"),
             role=lambda_role,
             memory_size=512,
-            timeout=cdk.Duration.seconds(120),
+            timeout=cdk.Duration.seconds(180),  # RSS 15 + parallel summaries 60 + S3
             layers=[dependencies_layer],
             environment={
                 "POWERTOOLS_SERVICE_NAME": "bedrock-brief",
@@ -214,7 +215,7 @@ class BedrockBriefStack(Stack):
             code=_lambda.Code.from_asset("lambda/generate_the_quarry"),
             role=lambda_role,
             memory_size=512,
-            timeout=cdk.Duration.seconds(60),
+            timeout=cdk.Duration.seconds(240),  # RSS 15 + two model calls at 60 + S3
             layers=[dependencies_layer],
             environment={
                 "POWERTOOLS_SERVICE_NAME": "bedrock-brief",
@@ -232,7 +233,7 @@ class BedrockBriefStack(Stack):
             code=_lambda.Code.from_asset("lambda/generate_core_sample"),
             role=lambda_role,
             memory_size=512,
-            timeout=cdk.Duration.seconds(60),
+            timeout=cdk.Duration.seconds(420),  # 9 YouTube calls + transcripts + two model calls + S3
             layers=[dependencies_layer],
             environment={
                 "POWERTOOLS_SERVICE_NAME": "bedrock-brief",
@@ -250,7 +251,7 @@ class BedrockBriefStack(Stack):
             code=_lambda.Code.from_asset("lambda/assemble_newsletter"),
             role=lambda_role,
             memory_size=512,
-            timeout=cdk.Duration.seconds(60),
+            timeout=cdk.Duration.seconds(120),  # five S3 calls at 20
             environment={
                 "POWERTOOLS_SERVICE_NAME": "bedrock-brief",
                 "CONTENT_BUCKET_NAME": content_bucket.bucket_name,
@@ -267,7 +268,7 @@ class BedrockBriefStack(Stack):
             code=_lambda.Code.from_asset("lambda/publish_ghost_post"),
             role=lambda_role,
             memory_size=512,
-            timeout=cdk.Duration.seconds(60),
+            timeout=cdk.Duration.seconds(180),  # two S3 reads + four Ghost calls at 15
             layers=[dependencies_layer],
             environment={
                 "POWERTOOLS_SERVICE_NAME": "bedrock-brief",
@@ -284,7 +285,9 @@ class BedrockBriefStack(Stack):
             code=_lambda.Code.from_asset("lambda/make_scheduled_issue"),
             role=lambda_role,
             memory_size=512,
-            timeout=cdk.Duration.seconds(300),  # 5 minutes for agent preparation
+            # Agent preparation waits up to 300s and the InvokeAgent client
+            # waits up to 480s between chunks, so the Lambda must outlast both.
+            timeout=cdk.Duration.seconds(900),
             layers=[dependencies_layer],
             environment={
                 "POWERTOOLS_SERVICE_NAME": "bedrock-brief",
@@ -347,6 +350,59 @@ class BedrockBriefStack(Stack):
             treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
         )
         scheduled_failure_alarm.add_alarm_action(cw_actions.SnsAction(alerts_topic))
+
+        # A section Lambda cannot raise: the Bedrock agent requires a
+        # well-formed response, so every handler catches its own exceptions and
+        # returns 200. The Errors metric therefore stays flat through most real
+        # failures, and an alarm built on it would be decoration. Watch the log
+        # marker those handlers print instead.
+        section_failure_metric = cloudwatch.Metric(
+            namespace="BedrockBrief",
+            metric_name="SectionFailure",
+            period=cdk.Duration.hours(1),
+            statistic="Sum",
+        )
+        for section_lambda in (
+            generate_introduction_lambda,
+            generate_fresh_cut_lambda,
+            generate_the_quarry_lambda,
+            generate_core_sample_lambda,
+            assemble_newsletter_lambda,
+            publish_ghost_post_lambda,
+        ):
+            # Reference the log group by name. Touching section_lambda.log_group
+            # makes CDK add a LogRetention custom resource, which would deploy a
+            # extra Lambda and rewrite retention on the existing log groups.
+            section_log_group = logs.LogGroup.from_log_group_name(
+                self, f"{section_lambda.node.id}LogGroupRef",
+                f"/aws/lambda/{section_lambda.function_name}",
+            )
+            logs.MetricFilter(
+                self, f"{section_lambda.node.id}SectionFailureFilter",
+                log_group=section_log_group,
+                filter_pattern=logs.FilterPattern.literal(
+                    '"BEDROCK_BRIEF_SECTION_FAILURE"'
+                ),
+                metric_namespace="BedrockBrief",
+                metric_name="SectionFailure",
+                metric_value="1",
+                default_value=0,
+            )
+
+        section_failure_alarm = cloudwatch.Alarm(
+            self, "SectionFailureAlarm",
+            alarm_name="BedrockBrief-Section-Failure",
+            alarm_description=(
+                "A Bedrock Brief section reported an error. The handlers cannot "
+                "raise, so this watches the failure marker they log instead."
+            ),
+            metric=section_failure_metric,
+            threshold=1,
+            evaluation_periods=1,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+        )
+        section_failure_alarm.add_alarm_action(cw_actions.SnsAction(alerts_topic))
 
         # Create IAM role for Bedrock agent
         agent_role = iam.Role(

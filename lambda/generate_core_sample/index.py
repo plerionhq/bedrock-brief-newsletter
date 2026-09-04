@@ -7,14 +7,39 @@ import boto3
 import os
 import requests
 from datetime import datetime, timezone, timedelta
+from botocore.config import Config
 from botocore.exceptions import ClientError
 from typing import Dict, Any, List, Optional
 from pathlib import Path
 from jinja2 import Environment, FileSystemLoader
+import socket
 from youtube_transcript_api import YouTubeTranscriptApi
+
+# YouTubeTranscriptApi offers no timeout setting, so bound it at the socket.
+# Without this one wedged transcript fetch can consume the whole Lambda.
+socket.setdefaulttimeout(20)
 import re
 
 from utils import BEDROCK_SYSTEM_PROMPT, is_ai_related, get_secret
+
+# Bound every outbound call. Default botocore read timeouts are 60s with
+# retries, which is longer than this Lambda's own budget, so one slow
+# dependency could consume the whole run. That is what broke the introduction.
+_bedrock = boto3.client(
+    "bedrock-runtime",
+    region_name="us-east-1",
+    config=Config(
+        read_timeout=30, connect_timeout=5, retries={"total_max_attempts": 2}
+    ),
+)
+_s3 = boto3.client(
+    "s3",
+    config=Config(
+        read_timeout=10, connect_timeout=5, retries={"total_max_attempts": 2}
+    ),
+)
+HTTP_TIMEOUT_SECONDS = 15
+
 
 # Get Bedrock model ID from environment variable
 BEDROCK_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "anthropic.claude-3-sonnet-20240229-v1:0")
@@ -45,7 +70,7 @@ def fetch_channel_videos(channel_id: str, api_key: str, max_results: int = 20) -
             'id': channel_id
         }
         
-        response = requests.get(channel_url, params=channel_params)
+        response = requests.get(channel_url, params=channel_params, timeout=HTTP_TIMEOUT_SECONDS)
         response.raise_for_status()
         channel_data = response.json()
         
@@ -64,7 +89,7 @@ def fetch_channel_videos(channel_id: str, api_key: str, max_results: int = 20) -
             'maxResults': max_results
         }
         
-        response = requests.get(playlist_url, params=playlist_params)
+        response = requests.get(playlist_url, params=playlist_params, timeout=HTTP_TIMEOUT_SECONDS)
         response.raise_for_status()
         playlist_data = response.json()
         
@@ -82,7 +107,7 @@ def fetch_channel_videos(channel_id: str, api_key: str, max_results: int = 20) -
             'id': ','.join(video_ids)
         }
         
-        response = requests.get(videos_url, params=videos_params)
+        response = requests.get(videos_url, params=videos_params, timeout=HTTP_TIMEOUT_SECONDS)
         response.raise_for_status()
         
         videos_data = response.json()
@@ -154,7 +179,6 @@ def analyze_videos_with_bedrock(videos: List[Dict[str, Any]]) -> Dict[str, Any]:
     
     try:
         # Initialize Bedrock client
-        bedrock = boto3.client('bedrock-runtime', region_name='us-east-1')
         
         # Format videos for analysis
         formatted_videos = []
@@ -197,7 +221,7 @@ Please provide your analysis in the following JSON format:
 """
         
         # Call Bedrock for analysis
-        response = bedrock.invoke_model(
+        response = _bedrock.invoke_model(
             modelId=BEDROCK_MODEL_ID,
             body=json.dumps({
                 "anthropic_version": "bedrock-2023-05-31",
@@ -256,7 +280,6 @@ def generate_video_summary(best_video: Dict[str, Any]) -> str:
     
     try:
         # Initialize Bedrock client
-        bedrock = boto3.client('bedrock-runtime', region_name='us-east-1')
         
         # Fetch transcript for the video
         video_id = best_video['id']
@@ -275,7 +298,7 @@ Transcript: {transcript}
 """
         
         # Call Bedrock for summary
-        response = bedrock.invoke_model(
+        response = _bedrock.invoke_model(
             modelId=BEDROCK_MODEL_ID,
             body=json.dumps({
                 "anthropic_version": "bedrock-2023-05-31",
@@ -500,7 +523,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             raise ValueError("CONTENT_BUCKET_NAME environment variable is required")
         
         # Create S3 client
-        s3_client = boto3.client('s3')
+        s3_client = _s3
         
         # Generate filename based on template name and date
         date_str = cutoff_date.strftime("%Y-%m-%d")
@@ -547,6 +570,10 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     except Exception as e:
         # Error response in same format
         error_text = f"Error occurred while generating core sample: {str(e)}"
+        # The agent contract requires a well-formed response, so this
+        # handler cannot raise. Emit a marker instead: a log metric
+        # filter alarms on it, otherwise the failure is invisible.
+        print(f"BEDROCK_BRIEF_SECTION_FAILURE generate_core_sample: {str(e)}")
         
         response_body = {
             'TEXT': {
