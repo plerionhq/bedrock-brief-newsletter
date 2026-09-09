@@ -14,12 +14,17 @@ import sys
 import time
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import harness  # noqa: E402
+
+
+def _now():
+    """S3 returns an aware datetime; sections are written during the run."""
+    return datetime.now(timezone.utc)
 
 ROOT = Path(__file__).resolve().parent.parent
 MARKER = "BEDROCK_BRIEF_SECTION_FAILURE"
@@ -173,7 +178,7 @@ class S3KeyContract(unittest.TestCase):
             if Key not in {written[0], "fresh_cut_2026-09-02.md",
                            "the_quarry_2026-09-02.md", "core_sample_2026-09-02.md"}:
                 raise RuntimeError(f"unexpected key {Key}")
-            return {"Body": io.BytesIO(b"SECTION")}
+            return {"Body": io.BytesIO(b"SECTION"), "LastModified": _now()}
 
         assemble._s3.responses["get_object"] = get_object
         assemble.assemble_newsletter("bucket", "2026-09-02")
@@ -194,7 +199,7 @@ class AssembleRequiresEverySection(unittest.TestCase):
         def get_object(Bucket, Key):
             if Key not in present:
                 raise RuntimeError("missing")
-            return {"Body": io.BytesIO(present[Key].encode())}
+            return {"Body": io.BytesIO(present[Key].encode()), "LastModified": _now()}
 
         assemble._s3.responses["get_object"] = get_object
         return assemble.assemble_newsletter("bucket", "2026-09-09")
@@ -359,6 +364,10 @@ class LiteralLimits(unittest.TestCase):
         self.assertEqual(intro.CANDIDATE_TARGET, 10)
         # The fetch must stay inside one wave, or the budget table is wrong.
         self.assertLessEqual(intro.CANDIDATE_TARGET, intro.SEARCH_FETCH_WORKERS)
+
+    def test_a_section_belongs_to_the_run_that_wrote_it(self):
+        """The window a stale section is judged against. Assert the number."""
+        self.assertEqual(assemble.MAX_SECTION_AGE, timedelta(hours=12))
 
     def test_other_blogs_cap_matches_the_video_cap(self):
         self.assertEqual(quarry.MAX_OTHER_BLOGS, 5)

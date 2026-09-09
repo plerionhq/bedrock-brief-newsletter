@@ -9,12 +9,17 @@ import contextlib
 import io
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import harness  # noqa: E402
+
+
+def _now():
+    """S3 returns an aware datetime; sections are written during the run."""
+    return datetime.now(timezone.utc)
 from botocore.exceptions import ClientError  # noqa: E402
 
 intro = harness.load("generate_introduction")
@@ -218,7 +223,7 @@ class AssemblePartialIssue(unittest.TestCase):
                 raise ClientError(
                     {"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject"
                 )
-            return {"Body": io.BytesIO(present[Key].encode())}
+            return {"Body": io.BytesIO(present[Key].encode()), "LastModified": _now()}
 
         assemble._s3.responses["get_object"] = get_object
 
@@ -712,6 +717,100 @@ class IntroductionFetchStaysOneWave(unittest.TestCase):
 
         self.assertGreater(len(stub.pages), 1, "page 1 must fall short of the target")
         self.assertLessEqual(len(stub.fetched), intro.SEARCH_FETCH_WORKERS)
+
+
+class SearchFailureMustNotPublish(unittest.TestCase):
+    """Stated requirement: if the news search fails, no issue goes out.
+
+    Both reviews of the 8 Sep incident recommended the opposite, a degraded
+    issue with a fallback introduction. The decision is deliberate and this
+    class is the guard on it. Every link in the chain is asserted, because
+    the failure only holds if all of them do.
+    """
+
+    def setUp(self):
+        self._get = harness.REQUESTS.get
+        self._key = intro.SEARCH_API_KEY
+        intro.SEARCH_API_KEY = "test-key"
+
+    def tearDown(self):
+        harness.REQUESTS.get = self._get
+        intro.SEARCH_API_KEY = self._key
+
+    def _search_returns(self, status):
+        def fail(url, **kwargs):
+            if "searchapi.io" in url:
+                raise harness.REQUESTS.exceptions.RequestException(f"{status} Server Error")
+            raise AssertionError("no article may be fetched without search results")
+        harness.REQUESTS.get = fail
+
+    def test_a_503_search_yields_no_articles(self):
+        self._search_returns(503)
+        self.assertEqual(intro.get_news_articles(), [])
+
+    def test_no_articles_raises_rather_than_writing_a_fallback(self):
+        self._search_returns(503)
+        cutoff = datetime(2026, 9, 2, 3, 0, tzinfo=timezone.utc)
+        with self.assertRaises(Exception) as caught:
+            intro.generate_introduction(cutoff)
+        self.assertIn("Failed to fetch news articles", str(caught.exception))
+
+    def test_the_model_is_never_called_without_articles(self):
+        """A fallback introduction must not be invented from nothing."""
+        self._search_returns(503)
+        calls = []
+        original = intro.send_to_bedrock
+        intro.send_to_bedrock = lambda *a, **k: calls.append(a) or "invented"
+        try:
+            with self.assertRaises(Exception):
+                intro.generate_introduction(
+                    datetime(2026, 9, 2, 3, 0, tzinfo=timezone.utc)
+                )
+        finally:
+            intro.send_to_bedrock = original
+        self.assertEqual(calls, [])
+
+    def test_assembly_refuses_without_the_introduction(self):
+        def get_object(Bucket, Key):
+            if Key.startswith("introduction"):
+                raise ClientError(
+                    {"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject"
+                )
+            return {"Body": io.BytesIO(b"SECTION"), "LastModified": _now()}
+
+        assemble._s3.responses["get_object"] = get_object
+        with self.assertRaises(Exception) as caught:
+            assemble.assemble_newsletter("bucket", "2026-09-02")
+        self.assertIn("introduction", str(caught.exception))
+
+    def test_an_earlier_runs_introduction_is_not_reused(self):
+        """The hole this closes: a broken search plus a leftover file."""
+        # A fixed age, not one derived from MAX_SECTION_AGE: a test that
+        # computes its input from the constant it checks can only agree with it.
+        old = datetime.now(timezone.utc) - timedelta(days=2)
+
+        def get_object(Bucket, Key):
+            when = old if Key.startswith("introduction") else _now()
+            return {"Body": io.BytesIO(b"SECTION"), "LastModified": when}
+
+        assemble._s3.responses["get_object"] = get_object
+        with self.assertRaises(Exception) as caught:
+            assemble.assemble_newsletter("bucket", "2026-09-02")
+        self.assertIn("earlier run", str(caught.exception))
+
+    def test_an_unknown_write_time_fails_closed(self):
+        assemble._s3.responses["get_object"] = lambda **kw: {
+            "Body": io.BytesIO(b"SECTION")
+        }
+        with self.assertRaises(Exception):
+            assemble.assemble_newsletter("bucket", "2026-09-02")
+
+    def test_a_section_written_during_this_run_is_accepted(self):
+        """The guard must not refuse a healthy run."""
+        assemble._s3.responses["get_object"] = lambda **kw: {
+            "Body": io.BytesIO(b"SECTION"), "LastModified": _now()
+        }
+        self.assertIn("SECTION", assemble.assemble_newsletter("bucket", "2026-09-02"))
 
 
 if __name__ == "__main__":

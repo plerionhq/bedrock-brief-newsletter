@@ -5,10 +5,17 @@ Lambda function to assemble the complete newsletter from individual sections
 import json
 import boto3
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from typing import Dict, Any, List, Optional
+
+# A section must have been written for this run. Without this, a run whose
+# introduction failed could find the section an earlier run left under the
+# same cutoff date and publish an issue anyway. The introduction cannot be
+# built while the news search is down, and an issue must not go out in that
+# case, so presence alone is not enough.
+MAX_SECTION_AGE = timedelta(hours=12)
 
 _s3 = boto3.client(
     "s3",
@@ -18,7 +25,7 @@ _s3 = boto3.client(
 )
 
 
-def read_section_from_s3(bucket_name: str, section_name: str) -> Optional[str]:
+def read_section_from_s3(bucket_name: str, section_name: str) -> Optional[Dict]:
     """
     Read a newsletter section from S3.
     
@@ -27,7 +34,7 @@ def read_section_from_s3(bucket_name: str, section_name: str) -> Optional[str]:
         section_name: Name of the section file (e.g., 'introduction_2024-01-15.md')
         
     Returns:
-        Section content as string, or None if not found
+        Dict with 'content' and 'last_modified', or None if not found
     """
     try:
         s3_client = _s3
@@ -38,7 +45,7 @@ def read_section_from_s3(bucket_name: str, section_name: str) -> Optional[str]:
         )
         
         content = response['Body'].read().decode('utf-8')
-        return content
+        return {'content': content, 'last_modified': response.get('LastModified')}
         
     except ClientError as e:
         if e.response['Error']['Code'] == 'NoSuchKey':
@@ -110,24 +117,39 @@ def assemble_newsletter(bucket_name: str, date_str: str) -> str:
     
     newsletter_parts = []
     missing = []
+    stale = []
+    now = datetime.now(timezone.utc)
 
     # Read and add each section in order
     for section in section_order:
         # Look for the section file with the date
         section_filename = f"{section}_{date_str}.md"
 
-        content = read_section_from_s3(bucket_name, section_filename)
-        if content and content.strip():
-            newsletter_parts.append(content)
-        else:
+        section_data = read_section_from_s3(bucket_name, section_filename)
+        if not section_data or not section_data['content'].strip():
             missing.append(section)
+            continue
 
-    # Every section is required. Silently dropping one shipped an issue with a
-    # hole in it and told nobody.
-    if missing:
+        written = section_data.get('last_modified')
+        # An unknown write time fails closed: better no issue than a stale one.
+        if written is None or now - written > MAX_SECTION_AGE:
+            age = "unknown age" if written is None else f"{(now - written).days}d old"
+            stale.append(f"{section} ({age})")
+            continue
+
+        newsletter_parts.append(section_data['content'])
+
+    # Every section is required, and each must belong to this run. Silently
+    # dropping one shipped an issue with a hole in it and told nobody;
+    # reusing one would ship an issue the search never supported.
+    if missing or stale:
+        problems = []
+        if missing:
+            problems.append(f"missing sections: {', '.join(missing)}")
+        if stale:
+            problems.append(f"sections left by an earlier run: {', '.join(stale)}")
         raise Exception(
-            f"Cannot assemble newsletter for {date_str}: missing sections: "
-            f"{', '.join(missing)}"
+            f"Cannot assemble newsletter for {date_str}: {'; '.join(problems)}"
         )
 
     # Combine all parts
