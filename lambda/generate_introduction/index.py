@@ -27,10 +27,9 @@ BEDROCK_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "anthropic.claude-3-sonnet
 SEARCH_API_KEY = get_secret("SEARCH_API_KEY")
 YOUTUBE_API_KEY = get_secret("YOUTUBE_API_KEY")
 
-# Articles we send to the model. We ask the search API for more candidates than
-# this, because some pages fail to download, and keep the first that succeed.
+# Articles we send to the model. We collect more candidates than this, because
+# some pages fail to download, and keep the first that succeed.
 MAX_ARTICLES = 5
-SEARCH_RESULTS = 8
 
 # The search API's google_news engine stopped serving any query containing a
 # site: term: it hangs for 90s and then returns 503. Positive and negative
@@ -53,6 +52,7 @@ EXCLUDED_DOMAINS = (
     "wsj.com",
     "bloomberg.com",
     "youtube.com",
+    "youtu.be",
     "investors.com",
     "reuters.com",
     "crn.com",
@@ -105,9 +105,12 @@ _s3 = boto3.client(
     ),
 )
 
-# Time budget, worst case, against a 300s Lambda:
-#   search 120 (4 pages x 30) + article fetches 20 (2 waves x 10)
-#   + introduction 90 (2 x 45) + S3 45 = 275s.
+# Time budget, worst case, against the 420s Lambda:
+#   search 120 (4 pages x 30) + article fetch 60 (one wave of 10 workers,
+#   10s re-applied over 1 + MAX_REDIRECTS hops) + introduction 90 (2 x 45)
+#   + S3 20 (2 x 10) = 290s.
+# The candidate cap is what keeps the fetch to one wave. Without it a page is
+# consumed whole, candidates reach 19, and the fetch becomes two waves.
 # Each stage below refuses to start unless it can finish, so the Lambda returns
 # a clean error to the agent instead of dying mid-run.
 BEDROCK_STAGE_BUDGET_SECONDS = 140
@@ -126,15 +129,23 @@ def redact(text: str, secret: Optional[str]) -> str:
     return text
 
 
-def is_excluded_source(source: str) -> bool:
-    """True if the publisher display name is one we leave out."""
-    name = (source or "").lower()
+def is_excluded_source(source) -> bool:
+    """True if the publisher display name is one we leave out.
+
+    Anything that is not a string is not a name. Coercing one with str()
+    reads a dict's punctuation as text, so {"name": "Reuters"} would match
+    by accident. An unreadable name only costs a download, because the
+    resolved-domain check is what guarantees the exclusion.
+    """
+    if not isinstance(source, str):
+        return False
+    name = source.lower()
     return any(k in name for k in EXCLUDED_SOURCE_KEYWORDS)
 
 
 def is_excluded_domain(url: str) -> bool:
     """True if the URL is on a publisher we leave out of the introduction."""
-    host = (urlparse(url).hostname or "").lower()
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
     if host.startswith("www."):
         host = host[4:]
     return any(host == d or host.endswith("." + d) for d in EXCLUDED_DOMAINS)
@@ -324,14 +335,19 @@ def get_news_articles() -> List[Dict]:
             if not link or link in seen_links:
                 continue
             seen_links.add(link)
-            if is_excluded_source(result.get("source", "")):
+            if is_excluded_source(result.get("source")):
                 skipped += 1
                 continue
             candidates.append(result)
         if len(candidates) >= CANDIDATE_TARGET:
             break
 
-    print(f"{len(candidates)} candidates from {page_num} page(s), "
+    # A page is consumed whole, so the loop can overshoot. Trim to the target
+    # to keep the fetch inside one wave of SEARCH_FETCH_WORKERS.
+    pages_read = page_num
+    candidates = candidates[:CANDIDATE_TARGET]
+
+    print(f"{len(candidates)} candidates from {pages_read} page(s), "
           f"{skipped} skipped by publisher")
 
     if not candidates:
@@ -347,9 +363,15 @@ def get_news_articles() -> List[Dict]:
 
     downloaded_articles = []
     excluded = 0
+    seen_urls = set()
     for result, page in zip(candidates, fetched):
         if not page:
             continue
+        # Two redirectors can lead to one story, and the dedupe above only saw
+        # the opaque links.
+        if page['url'] in seen_urls:
+            continue
+        seen_urls.add(page['url'])
         # Search results only ever carry a google.com redirect link, so the
         # publisher is not known until the redirects have been followed.
         if is_excluded_domain(page['url']):

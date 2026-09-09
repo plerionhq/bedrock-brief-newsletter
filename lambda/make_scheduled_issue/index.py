@@ -109,6 +109,22 @@ def prepare_agent(client, agent_id):
 ACTION_GROUP_ERROR_PREFIX = "Error occurred while"
 PUBLISH_ACTION_GROUP = "PublishGhostPostActionGroup"
 
+# Publishing reports a structured result. Requiring the status it sets on
+# success is a positive assertion; matching failure wording is a blocklist
+# against an open set, and it missed three real outcomes: a null result when
+# post creation failed, a created-but-unscheduled draft, and the failure text
+# the Bedrock runtime writes itself when the Lambda errors or is throttled.
+PUBLISHED_STATUS = "scheduled"
+
+
+def publish_succeeded(text):
+    """True only if publishing reported a scheduled post."""
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("status") == PUBLISHED_STATUS
+
 
 def invoke_agent(client, agent_id, alias_id, prompt, session_id):
     """Invoke the Bedrock agent and handle streaming response"""
@@ -135,7 +151,7 @@ def invoke_agent(client, agent_id, alias_id, prompt, session_id):
         completion = ""
         published = False
         failures = []
-        action_group = None
+        names = {}
         logger.info("Newsletter generation started...")
         
         for event in response.get("completion"):
@@ -153,23 +169,32 @@ def invoke_agent(client, agent_id, alias_id, prompt, session_id):
                     logger.info("%s: %s", key, value)
 
                 # Read the outcome from the trace, not from the agent's prose.
-                # Action group input and output arrive as a pair, so the name
-                # from the input names the output that follows it.
+                # Both halves carry a traceId, so join on it rather than
+                # assuming an input is always followed by its own observation.
                 orchestration = trace.get('orchestrationTrace', {})
-                invocation = orchestration.get('invocationInput', {}).get(
-                    'actionGroupInvocationInput'
-                )
-                if invocation:
-                    action_group = invocation.get('actionGroupName')
-                output = orchestration.get('observation', {}).get(
-                    'actionGroupInvocationOutput'
-                )
+                trace_id = None
+                invocation = orchestration.get('invocationInput', {})
+                if invocation.get('actionGroupInvocationInput'):
+                    trace_id = invocation.get('traceId')
+                    names[trace_id] = invocation[
+                        'actionGroupInvocationInput'
+                    ].get('actionGroupName')
+
+                observation = orchestration.get('observation', {})
+                output = observation.get('actionGroupInvocationOutput')
                 if output is not None:
                     text = output.get('text', '') or ''
+                    name = names.get(observation.get('traceId'), 'unknown')
                     if text.startswith(ACTION_GROUP_ERROR_PREFIX):
-                        failures.append(f"{action_group}: {text}")
-                    elif action_group == PUBLISH_ACTION_GROUP:
-                        published = True
+                        failures.append(f"{name}: {text}")
+                    elif name == PUBLISH_ACTION_GROUP:
+                        if publish_succeeded(text):
+                            published = True
+                            logger.info("Publishing reported: %s", text)
+                        else:
+                            failures.append(
+                                f"{name} did not report a scheduled post: {text}"
+                            )
         
         logger.info(f"Newsletter generation completed. Total length: {len(completion)} characters")
         
@@ -220,7 +245,7 @@ def handler(event, context):
         # Generate newsletter
         result = invoke_agent(client, AGENT_ID, ALIAS_ID, "Generate a newsletter", session_id)
 
-        if not result or not result.get("completion"):
+        if not result:
             logger.error("Failed to generate newsletter")
             raise RuntimeError(
                 f"Failed to generate newsletter (session_id={session_id})"

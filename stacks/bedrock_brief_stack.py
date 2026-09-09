@@ -177,7 +177,7 @@ class BedrockBriefStack(Stack):
             code=_lambda.Code.from_asset("lambda/generate_introduction"),
             role=lambda_role,
             memory_size=1769,  # one full vCPU; article parsing is CPU-bound
-            timeout=cdk.Duration.seconds(420),  # search 120 + fetch 50 + model 90 + S3, then a guarded image stage
+            timeout=cdk.Duration.seconds(420),  # search 120 + fetch 60 + model 90 + S3 20, then a guarded image stage
             layers=[dependencies_layer],
             environment={
                 "POWERTOOLS_SERVICE_NAME": "bedrock-brief",
