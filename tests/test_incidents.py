@@ -414,8 +414,6 @@ class PublishFeatureImage(unittest.TestCase):
             harness.REQUESTS.post = original
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 
 class ResolvingSearchStub:
@@ -602,3 +600,119 @@ class SearchKeyStaysOutOfTheLog(unittest.TestCase):
         output = buffer.getvalue()
         self.assertIn("Error fetching news", output, "the failure must still be logged")
         self.assertNotIn(key, output)
+
+
+class IntroductionExclusionEdges(unittest.TestCase):
+    """Probed against the resolved host, which is the check that guarantees it."""
+
+    def test_a_fully_qualified_host_is_still_excluded(self):
+        """A trailing dot is legal and made the host match nothing."""
+        self.assertTrue(intro.is_excluded_domain("https://aws.amazon.com./blogs/x"))
+
+    def test_youtu_be_is_youtube(self):
+        self.assertTrue(intro.is_excluded_domain("https://youtu.be/abc"))
+
+    def test_an_excluded_name_inside_a_longer_host_is_kept(self):
+        self.assertFalse(intro.is_excluded_domain("https://aws.amazon.com.evil.example/x"))
+
+    def test_case_and_port_do_not_defeat_the_check(self):
+        self.assertTrue(intro.is_excluded_domain("https://AWS.AMAZON.COM:443/x"))
+
+
+class IntroductionSurvivesOddSearchData(unittest.TestCase):
+    """The publisher name is third-party data, so it need not be a string."""
+
+    def setUp(self):
+        self._get = harness.REQUESTS.get
+        self._key = intro.SEARCH_API_KEY
+        intro.SEARCH_API_KEY = "test-key"
+
+    def tearDown(self):
+        harness.REQUESTS.get = self._get
+        intro.SEARCH_API_KEY = self._key
+
+    def test_a_structured_source_does_not_lose_the_section(self):
+        """searchapi.io returning {"name": ...} must not raise past the guarantee."""
+        resolves = {"https://www.google.com/goto?url=OK": "https://www.cnbc.com/y"}
+        stub = ResolvingSearchStub(resolves, sources={
+            "https://www.google.com/goto?url=OK": {"name": "CNBC"},
+        })
+        harness.REQUESTS.get = stub
+
+        articles = intro.get_news_articles()
+
+        self.assertTrue(articles, "an unreadable publisher name must not empty the run")
+        self.assertIn("cnbc.com", articles[0]["link"])
+
+    def test_a_missing_source_key_is_tolerated(self):
+        self.assertFalse(intro.is_excluded_source(None))
+
+    def test_the_name_check_itself_handles_a_non_string(self):
+        """The caller catches, so assert the check does not need catching."""
+        for odd in ({"name": "CNBC"}, ["CNBC"], 7):
+            with self.subTest(source=odd):
+                self.assertFalse(intro.is_excluded_source(odd))
+
+    def test_a_structured_source_is_not_read_as_an_excluded_name(self):
+        """str({'name': 'Reuters'}) contains 'reuters', which must not match."""
+        self.assertFalse(intro.is_excluded_source({"name": "Reuters"}))
+
+
+class IntroductionDuplicateStories(unittest.TestCase):
+    """Paging made it possible for one story to arrive twice."""
+
+    def setUp(self):
+        self._get = harness.REQUESTS.get
+        self._key = intro.SEARCH_API_KEY
+        intro.SEARCH_API_KEY = "test-key"
+
+    def tearDown(self):
+        harness.REQUESTS.get = self._get
+        intro.SEARCH_API_KEY = self._key
+
+    def test_two_redirectors_for_one_story_yield_one_article(self):
+        story = "https://pub.example/same-story"
+        resolves = {
+            "https://www.google.com/goto?url=A": story,
+            "https://www.google.com/goto?url=B": story,
+            "https://www.google.com/goto?url=C": "https://pub.example/other",
+        }
+        harness.REQUESTS.get = ResolvingSearchStub(resolves)
+
+        articles = intro.get_news_articles()
+
+        links = [a["link"] for a in articles]
+        self.assertEqual(len(links), len(set(links)), links)
+        self.assertEqual(links.count(story), 1)
+
+
+class IntroductionFetchStaysOneWave(unittest.TestCase):
+    """A page is consumed whole, so the loop can overshoot the target."""
+
+    def setUp(self):
+        self._get = harness.REQUESTS.get
+        self._key = intro.SEARCH_API_KEY
+        intro.SEARCH_API_KEY = "test-key"
+
+    def tearDown(self):
+        harness.REQUESTS.get = self._get
+        intro.SEARCH_API_KEY = self._key
+
+    def test_candidates_never_exceed_one_wave_of_workers(self):
+        """Nineteen candidates would be two waves, and the budget assumes one."""
+        resolves = {f"https://www.google.com/goto?url=R{i}": f"https://pub{i}.example/a"
+                    for i in range(30)}
+        # Nine of every ten survive, so page 1 ends one short of the target.
+        sources = {link: ("" if i % 10 != 9 else "Reuters")
+                   for i, link in enumerate(resolves)}
+        stub = ResolvingSearchStub(resolves, sources=sources)
+        harness.REQUESTS.get = stub
+
+        intro.get_news_articles()
+
+        self.assertGreater(len(stub.pages), 1, "page 1 must fall short of the target")
+        self.assertLessEqual(len(stub.fetched), intro.SEARCH_FETCH_WORKERS)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

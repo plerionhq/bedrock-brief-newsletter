@@ -8,6 +8,7 @@ reads, and whether work that must run concurrently actually does.
 """
 
 import io
+import json
 import re
 import sys
 import time
@@ -355,7 +356,9 @@ class LiteralLimits(unittest.TestCase):
 
     def test_articles_and_candidates(self):
         self.assertEqual(intro.MAX_ARTICLES, 5)
-        self.assertEqual(intro.SEARCH_RESULTS, 8)
+        self.assertEqual(intro.CANDIDATE_TARGET, 10)
+        # The fetch must stay inside one wave, or the budget table is wrong.
+        self.assertLessEqual(intro.CANDIDATE_TARGET, intro.SEARCH_FETCH_WORKERS)
 
     def test_other_blogs_cap_matches_the_video_cap(self):
         self.assertEqual(quarry.MAX_OTHER_BLOGS, 5)
@@ -386,8 +389,6 @@ class _Resp:
             raise harness.REQUESTS.exceptions.RequestException(str(self.status_code))
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 
 class PublishLevelImageOptionality(unittest.TestCase):
@@ -514,7 +515,15 @@ class OrchestratorRequiresPublication(unittest.TestCase):
     final answer cannot be the success signal.
     """
 
-    SUCCESS = "Ghost post created and scheduled: https://ghost.example/p/x"
+    # The shape publish_ghost_post actually returns on success.
+    SUCCESS = json.dumps({
+        "id": "6aa0f99733ea7b000133c7c0",
+        "title": "Bedrock Brief 09 Sep 2026",
+        "url": "https://bedrockbrief.com/p/abc/",
+        "status": "scheduled",
+        "scheduled_at": "2026-09-09T13:00:00Z",
+        "email_configured": True,
+    })
 
     def _run(self, actions):
         orch = harness.load("make_scheduled_issue")
@@ -528,6 +537,73 @@ class OrchestratorRequiresPublication(unittest.TestCase):
         ])
         self.assertTrue(result["published"])
         self.assertEqual(result["failures"], [])
+
+    def test_a_created_but_unscheduled_draft_is_not_published(self):
+        """The worst case: a draft in Ghost looks identical to a shipped issue."""
+        _, result = self._run([("PublishGhostPostActionGroup", json.dumps({
+            "status": "draft",
+            "error": "Failed to schedule post",
+            "scheduled_at": None,
+        }))])
+        self.assertFalse(result["published"])
+        self.assertTrue(result["failures"])
+
+    def test_a_null_result_is_not_published(self):
+        """publish returns None when post creation fails; json.dumps makes it 'null'."""
+        _, result = self._run([("PublishGhostPostActionGroup", "null")])
+        self.assertFalse(result["published"])
+        self.assertTrue(result["failures"])
+
+    def test_runtime_authored_failure_text_is_not_published(self):
+        """When the Lambda errors or throttles, Bedrock writes this, not us."""
+        for text in ("DependencyFailedException: the Lambda function failed",
+                     "The action group invocation failed with an internal error"):
+            with self.subTest(text=text):
+                _, result = self._run([("PublishGhostPostActionGroup", text)])
+                self.assertFalse(result["published"])
+                self.assertTrue(result["failures"])
+
+    def test_outputs_are_joined_to_inputs_by_trace_id(self):
+        """Two inputs before an observation must not misattribute the outcome."""
+        orch = harness.load("make_scheduled_issue")
+        events = [
+            {"trace": {"trace": {"orchestrationTrace": {
+                "traceId": "t1",
+                "invocationInput": {"traceId": "t1", "actionGroupInvocationInput": {
+                    "actionGroupName": "GenerateIntroductionActionGroup"}}}}}},
+            {"trace": {"trace": {"orchestrationTrace": {
+                "traceId": "t2",
+                "invocationInput": {"traceId": "t2", "actionGroupInvocationInput": {
+                    "actionGroupName": "PublishGhostPostActionGroup"}}}}}},
+            # The introduction's outcome arrives last, after the publish input.
+            {"trace": {"trace": {"orchestrationTrace": {
+                "observation": {"traceId": "t1", "actionGroupInvocationOutput": {
+                    "text": "Error occurred while generating introduction: boom"}}}}}},
+            {"chunk": {"bytes": b"done"}},
+        ]
+        result = orch.invoke_agent(AgentClient(events), "A", "B", "p", "s")
+
+        self.assertFalse(result["published"], "publish never reported anything")
+        self.assertIn("GenerateIntroductionActionGroup", result["failures"][0])
+
+    def test_an_orphan_observation_does_not_crash_the_run(self):
+        orch = harness.load("make_scheduled_issue")
+        events = [
+            {"trace": {"trace": {"orchestrationTrace": {
+                "observation": {"traceId": "nope", "actionGroupInvocationOutput": {
+                    "text": "Error occurred while publishing Ghost post: boom"}}}}}},
+            {"chunk": {"bytes": b"done"}},
+        ]
+        result = orch.invoke_agent(AgentClient(events), "A", "B", "p", "s")
+        self.assertFalse(result["published"])
+        self.assertTrue(result["failures"])
+
+    def test_the_publish_action_group_name_matches_the_agent_config(self):
+        """A rename in CDK would otherwise fail every run, blaming the agent."""
+        orch = harness.load("make_scheduled_issue")
+        config = (Path(__file__).resolve().parent.parent
+                  / "bedrock" / "agent_config.py").read_text()
+        self.assertIn(f'action_group_name="{orch.PUBLISH_ACTION_GROUP}"', config)
 
     def test_the_real_9_sep_run_is_not_a_success(self):
         _, result = self._run([
@@ -569,3 +645,7 @@ class OrchestratorRequiresPublication(unittest.TestCase):
         }
         response = orch.handler({}, Context())
         self.assertEqual(response["statusCode"], 200)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

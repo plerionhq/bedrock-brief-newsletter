@@ -47,10 +47,10 @@ def stack_timeout(construct_id):
 BUDGETS = {
     "generate_introduction": ("GenerateIntroductionFunction", [
         ("search api, up to 4 pages", 4, 30),
-        ("article fetch, parallel, 5 redirect hops at 10s", 1, 50),
+        ("article fetch, one wave, 1 + 5 redirect hops at 10s", 1, 60),
         ("introduction model call", 1, 90),
         ("save introduction to s3", 1, 20),
-    ], 280),
+    ], 290),
     "generate_fresh_cut": ("GenerateFreshCutFunction", [
         ("rss", 1, 15),
         ("summaries, parallel", 1, 60),
@@ -253,8 +253,6 @@ class FailuresAreVisible(unittest.TestCase):
         self.assertIn("BedrockBrief-ScheduledNewsletter-Failure", STACK)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 
 class GuardBudgetsAreRealNumbers(unittest.TestCase):
@@ -303,3 +301,7 @@ class ComputeMatchesTheWork(unittest.TestCase):
         )
         memory = int(re.search(r"memory_size=(\d+)", block.group(1)).group(1))
         self.assertGreaterEqual(memory, 1769)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
