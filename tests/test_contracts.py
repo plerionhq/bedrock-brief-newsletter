@@ -480,3 +480,92 @@ class OrchestratorSurfacesFailure(unittest.TestCase):
         orch.prepare_agent = lambda client, agent_id: False
         with self.assertRaises(Exception):
             orch.handler({}, Context())
+
+
+class AgentClient:
+    """Stands in for bedrock-agent-runtime, returning a built event stream."""
+
+    def __init__(self, events):
+        self.events = events
+
+    def invoke_agent(self, **kwargs):
+        return {"completion": self.events}
+
+
+def agent_events(actions, answer="<answer>done</answer>"):
+    """The trace stream the runtime emits: an input names the output after it."""
+    events = []
+    for name, text in actions:
+        events.append({"trace": {"trace": {"orchestrationTrace": {
+            "invocationInput": {
+                "actionGroupInvocationInput": {"actionGroupName": name}
+            }}}}})
+        events.append({"trace": {"trace": {"orchestrationTrace": {
+            "observation": {"actionGroupInvocationOutput": {"text": text}}
+        }}}})
+    events.append({"chunk": {"bytes": answer.encode()}})
+    return events
+
+
+class OrchestratorRequiresPublication(unittest.TestCase):
+    """2026-09-09: nothing was published and the run still reported success.
+
+    The agent returns a well-formed final answer when a section fails, so a
+    final answer cannot be the success signal.
+    """
+
+    SUCCESS = "Ghost post created and scheduled: https://ghost.example/p/x"
+
+    def _run(self, actions):
+        orch = harness.load("make_scheduled_issue")
+        client = AgentClient(agent_events(actions))
+        return orch, orch.invoke_agent(client, "A", "B", "prompt", "session")
+
+    def test_publishing_is_recorded_as_published(self):
+        _, result = self._run([
+            ("GenerateIntroductionActionGroup", "Introduction saved to S3"),
+            ("PublishGhostPostActionGroup", self.SUCCESS),
+        ])
+        self.assertTrue(result["published"])
+        self.assertEqual(result["failures"], [])
+
+    def test_the_real_9_sep_run_is_not_a_success(self):
+        _, result = self._run([
+            ("GenerateIntroductionActionGroup",
+             "Error occurred while generating introduction: Failed to fetch "
+             "news articles for introduction generation"),
+            ("AssembleNewsletterActionGroup",
+             "Error occurred while assembling newsletter: Cannot assemble "
+             "newsletter for 2026-09-02: missing sections: introduction"),
+        ])
+        self.assertFalse(result["published"])
+        self.assertEqual(len(result["failures"]), 2)
+
+    def test_a_failing_publish_does_not_count_as_published(self):
+        _, result = self._run([
+            ("PublishGhostPostActionGroup",
+             "Error occurred while publishing Ghost post: 500 from Ghost"),
+        ])
+        self.assertFalse(result["published"])
+        self.assertTrue(result["failures"])
+
+    def test_handler_raises_when_the_agent_answered_but_published_nothing(self):
+        orch = harness.load("make_scheduled_issue")
+        orch.prepare_agent = lambda client, agent_id: True
+        orch.invoke_agent = lambda *a, **k: {
+            "completion": "I could not complete the assembly and publication.",
+            "published": False,
+            "failures": ["GenerateIntroductionActionGroup: Error occurred ..."],
+        }
+        with self.assertRaises(Exception) as caught:
+            orch.handler({}, Context())
+        self.assertIn("without publishing", str(caught.exception))
+
+    def test_handler_returns_success_once_publishing_actually_ran(self):
+        orch = harness.load("make_scheduled_issue")
+        orch.prepare_agent = lambda client, agent_id: True
+        orch.invoke_agent = lambda *a, **k: {
+            "completion": "done", "published": True, "failures": [],
+        }
+        response = orch.handler({}, Context())
+        self.assertEqual(response["statusCode"], 200)

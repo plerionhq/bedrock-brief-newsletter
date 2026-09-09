@@ -5,6 +5,7 @@ Each test names the incident it reproduces. They fail against the code as it
 was before the fix, which is the only reason to keep them.
 """
 
+import contextlib
 import io
 import sys
 import unittest
@@ -415,3 +416,189 @@ class PublishFeatureImage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ResolvingSearchStub:
+    """Search returns redirectors only; each resolves to a mapped publisher."""
+
+    def __init__(self, resolves, sources=None, per_page=10):
+        self.resolves = resolves
+        self.sources = sources or {}
+        self.per_page = per_page
+        self.fetched = []
+        self.pages = []
+
+    def __call__(self, url, **kwargs):
+        if "searchapi.io" in url:
+            page = kwargs["params"]["page"]
+            self.pages.append(page)
+            links = list(self.resolves)
+            start = (page - 1) * self.per_page
+            chunk = links[start:start + self.per_page]
+            return Response(url, payload={"organic_results": [
+                {"link": link, "title": f"search title {link}",
+                 "source": self.sources.get(link, "Some Publisher")}
+                for link in chunk
+            ]})
+        self.fetched.append(url)
+        return Response(self.resolves[url])
+
+
+class IntroductionSearchOperators(unittest.TestCase):
+    """2026-09-09: the engine stopped serving any query containing site:.
+
+    It hung for 90s then returned 503, for both -site: and site:, while the
+    same query without the operator answered in seconds.
+    """
+
+    def setUp(self):
+        self._get = harness.REQUESTS.get
+        self._key = intro.SEARCH_API_KEY
+        intro.SEARCH_API_KEY = "test-key"
+
+    def tearDown(self):
+        harness.REQUESTS.get = self._get
+        intro.SEARCH_API_KEY = self._key
+
+    def _capture(self):
+        seen = {}
+
+        def capture(url, **kwargs):
+            seen.update(kwargs)
+            return Response(url, payload=search_payload([]))
+
+        harness.REQUESTS.get = capture
+        return seen
+
+    def test_the_query_actually_sent_has_no_site_operator(self):
+        seen = self._capture()
+        intro.fetch_aws_ai_news("k")
+        self.assertNotIn("site:", seen["params"]["q"])
+
+    def test_the_query_still_asks_about_aws_ai(self):
+        seen = self._capture()
+        intro.fetch_aws_ai_news("k")
+        self.assertIn("aws", seen["params"]["q"].lower())
+        self.assertIn("ai", seen["params"]["q"].lower())
+
+    def test_pages_are_requested_because_num_is_ignored(self):
+        seen = self._capture()
+        intro.fetch_aws_ai_news("k", 3)
+        self.assertEqual(seen["params"]["page"], 3)
+        self.assertNotIn("num", seen["params"])
+
+    def test_the_loop_walks_pages_when_a_page_is_mostly_excluded(self):
+        """Measured, 15 of 20 results are AWS's own blog, so one page is thin."""
+        resolves = {f"https://www.google.com/goto?url=R{i}": f"https://pub{i}.example/a"
+                    for i in range(30)}
+        # Only every fifth result is a publisher we keep.
+        sources = {link: ("CNBC" if i % 5 == 0 else "Amazon Web Services (AWS)")
+                   for i, link in enumerate(resolves)}
+        stub = ResolvingSearchStub(resolves, sources=sources)
+        harness.REQUESTS.get = stub
+
+        intro.get_news_articles()
+
+        self.assertGreater(len(stub.pages), 1, "a thin page must not end the search")
+        self.assertLessEqual(max(stub.pages), intro.SEARCH_PAGES_MAX)
+
+    def test_one_full_page_is_not_followed_by_a_second(self):
+        resolves = {f"https://www.google.com/goto?url=R{i}": f"https://pub{i}.example/a"
+                    for i in range(30)}
+        stub = ResolvingSearchStub(resolves)
+        harness.REQUESTS.get = stub
+
+        intro.get_news_articles()
+
+        self.assertEqual(stub.pages, [1], "a full page already meets the target")
+
+    def test_an_empty_page_stops_the_loop_instead_of_paying_for_four(self):
+        stub = ResolvingSearchStub({})
+        harness.REQUESTS.get = stub
+        self.assertEqual(intro.get_news_articles(), [])
+        self.assertEqual(stub.pages, [1])
+
+
+class IntroductionPublisherExclusions(unittest.TestCase):
+    """The site: query did the excluding server side. Now we do it ourselves."""
+
+    def setUp(self):
+        self._get = harness.REQUESTS.get
+        self._key = intro.SEARCH_API_KEY
+        intro.SEARCH_API_KEY = "test-key"
+
+    def tearDown(self):
+        harness.REQUESTS.get = self._get
+        intro.SEARCH_API_KEY = self._key
+
+    def test_excluded_publisher_is_dropped_on_the_resolved_url(self):
+        """The link is a redirector, so the host is only known after the fetch."""
+        resolves = {
+            "https://www.google.com/goto?url=AWS": "https://aws.amazon.com/blogs/x",
+            "https://www.google.com/goto?url=OK": "https://www.cnbc.com/y",
+        }
+        # A blank source defeats the pre-filter, so only the domain net can act.
+        harness.REQUESTS.get = ResolvingSearchStub(resolves, sources={
+            "https://www.google.com/goto?url=AWS": "",
+            "https://www.google.com/goto?url=OK": "",
+        })
+
+        articles = intro.get_news_articles()
+
+        hosts = [a["link"] for a in articles]
+        self.assertTrue(all("amazon.com" not in h for h in hosts), hosts)
+        self.assertTrue(any("cnbc.com" in h for h in hosts), hosts)
+
+    def test_subdomains_of_an_excluded_domain_are_excluded(self):
+        self.assertTrue(intro.is_excluded_domain("https://aws.amazon.com/blogs/x"))
+
+    def test_a_domain_that_merely_ends_in_the_same_letters_is_kept(self):
+        """notamazon.com must not match amazon.com."""
+        self.assertFalse(intro.is_excluded_domain("https://notamazon.com/x"))
+
+    def test_amazons_newsroom_is_excluded_too(self):
+        self.assertTrue(intro.is_excluded_domain("https://www.aboutamazon.com/news/x"))
+
+    def test_publisher_prefilter_avoids_paying_for_the_download(self):
+        resolves = {
+            "https://www.google.com/goto?url=AWS": "https://aws.amazon.com/blogs/x",
+            "https://www.google.com/goto?url=OK": "https://www.cnbc.com/y",
+        }
+        stub = ResolvingSearchStub(resolves, sources={
+            "https://www.google.com/goto?url=AWS": "Amazon Web Services (AWS)",
+            "https://www.google.com/goto?url=OK": "CNBC",
+        })
+        harness.REQUESTS.get = stub
+
+        intro.get_news_articles()
+
+        self.assertNotIn("https://www.google.com/goto?url=AWS", stub.fetched)
+        self.assertIn("https://www.google.com/goto?url=OK", stub.fetched)
+
+
+class SearchKeyStaysOutOfTheLog(unittest.TestCase):
+    """The key is a query parameter, and requests puts the URL in the error."""
+
+    def setUp(self):
+        self._get = harness.REQUESTS.get
+
+    def tearDown(self):
+        harness.REQUESTS.get = self._get
+
+    def test_the_key_is_not_printed_when_the_search_fails(self):
+        key = "SUPERSECRETKEY123"
+
+        def fail(url, **kwargs):
+            raise harness.REQUESTS.exceptions.RequestException(
+                f"503 Server Error for url: {url}?api_key={key}"
+            )
+
+        harness.REQUESTS.get = fail
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            result = intro.fetch_aws_ai_news(key)
+
+        self.assertIsNone(result)
+        output = buffer.getvalue()
+        self.assertIn("Error fetching news", output, "the failure must still be logged")
+        self.assertNotIn(key, output)

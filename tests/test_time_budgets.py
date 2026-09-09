@@ -46,7 +46,7 @@ def stack_timeout(construct_id):
 # Sequential calls add up. Calls inside a ThreadPoolExecutor count once.
 BUDGETS = {
     "generate_introduction": ("GenerateIntroductionFunction", [
-        ("search api", 1, 120),
+        ("search api, up to 4 pages", 4, 30),
         ("article fetch, parallel, 5 redirect hops at 10s", 1, 50),
         ("introduction model call", 1, 90),
         ("save introduction to s3", 1, 20),
@@ -106,7 +106,8 @@ class ConfiguredBoundsMatchTheTable(unittest.TestCase):
 
     def test_introduction_constants(self):
         intro = harness.load("generate_introduction")
-        self.assertEqual(intro.SEARCH_TIMEOUT_SECONDS, 120)
+        self.assertEqual(intro.SEARCH_TIMEOUT_SECONDS, 30)
+        self.assertEqual(intro.SEARCH_PAGES_MAX, 4)
         self.assertEqual(intro.ARTICLE_TIMEOUT_SECONDS, 10)
         self.assertEqual(intro.MAX_REDIRECTS, 5)
         cfg = intro._bedrock.kwargs["config"]
