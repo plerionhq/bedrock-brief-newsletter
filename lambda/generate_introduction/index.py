@@ -9,6 +9,7 @@ import requests
 import base64
 import random
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
 from datetime import datetime, timezone
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -31,10 +32,51 @@ YOUTUBE_API_KEY = get_secret("YOUTUBE_API_KEY")
 MAX_ARTICLES = 5
 SEARCH_RESULTS = 8
 
+# The search API's google_news engine stopped serving any query containing a
+# site: term: it hangs for 90s and then returns 503. Positive and negative
+# forms both fail, and the engine is fine without them, so the domain
+# exclusions below are applied to the results instead of the query.
+SEARCH_QUERY = "aws ai"
+# The engine ignores `num` and serves 10 results a page. Measured, 15 of 20
+# results for this query are AWS's own blog, which we exclude, so the page loop
+# keeps going until it has enough usable candidates or runs out of pages.
+SEARCH_PAGES_MAX = 4
+CANDIDATE_TARGET = MAX_ARTICLES * 2
+SEARCH_FETCH_WORKERS = 10
+
+# aboutamazon.com is Amazon's own newsroom. The site: query never excluded it,
+# because it is not a subdomain of amazon.com, but it is the same marketing
+# copy the rest of this list keeps out.
+EXCLUDED_DOMAINS = (
+    "amazon.com",
+    "aboutamazon.com",
+    "wsj.com",
+    "bloomberg.com",
+    "youtube.com",
+    "investors.com",
+    "reuters.com",
+    "crn.com",
+)
+
+# Each result carries a publisher display name, so the excluded publishers can
+# be dropped before we pay to download them. This is only an optimisation: the
+# resolved-domain check is what guarantees the exclusion.
+EXCLUDED_SOURCE_KEYWORDS = (
+    "amazon web services",
+    "about amazon",
+    "reuters",
+    "wall street journal",
+    "bloomberg",
+    "youtube",
+    "investor",
+    "crn",
+)
+
 # Every outbound call is bounded, so no single slow dependency can consume the
-# whole Lambda budget. The search API is the slow one: measured at 48s for 5
-# results and 74s for 8, so it needs a generous bound rather than a tight one.
-SEARCH_TIMEOUT_SECONDS = 120
+# whole Lambda budget. A healthy search now answers in 3-8s per page. The old
+# 120s bound existed for a query the engine no longer serves, and it only meant
+# the Lambda waited 90s to be told the search had failed.
+SEARCH_TIMEOUT_SECONDS = 30
 ARTICLE_TIMEOUT_SECONDS = 10
 MAX_REDIRECTS = 5
 
@@ -64,7 +106,8 @@ _s3 = boto3.client(
 )
 
 # Time budget, worst case, against a 300s Lambda:
-#   search 120 + article fetches 30 + introduction 90 (2 x 45) + S3 45 = 285s.
+#   search 120 (4 pages x 30) + article fetches 20 (2 waves x 10)
+#   + introduction 90 (2 x 45) + S3 45 = 275s.
 # Each stage below refuses to start unless it can finish, so the Lambda returns
 # a clean error to the agent instead of dying mid-run.
 BEDROCK_STAGE_BUDGET_SECONDS = 140
@@ -76,13 +119,34 @@ IMAGE_ATTEMPT_SECONDS = 70   # 45 model + 20 S3 + slack
 IMAGE_STAGE_BUDGET_SECONDS = 170  # 90 prompt call + one 70s attempt + slack
 
 
-def fetch_aws_ai_news(api_key: str, num_results: int = SEARCH_RESULTS) -> Optional[Dict]:
+def redact(text: str, secret: Optional[str]) -> str:
+    """Remove a secret from text bound for the log."""
+    if secret and secret in text:
+        text = text.replace(secret, "REDACTED")
+    return text
+
+
+def is_excluded_source(source: str) -> bool:
+    """True if the publisher display name is one we leave out."""
+    name = (source or "").lower()
+    return any(k in name for k in EXCLUDED_SOURCE_KEYWORDS)
+
+
+def is_excluded_domain(url: str) -> bool:
+    """True if the URL is on a publisher we leave out of the introduction."""
+    host = (urlparse(url).hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return any(host == d or host.endswith("." + d) for d in EXCLUDED_DOMAINS)
+
+
+def fetch_aws_ai_news(api_key: str, page: int = 1) -> Optional[Dict]:
     """
     Fetch the latest Google News results about "aws ai".
     
     Args:
         api_key: The SearchAPI key
-        num_results: Number of results to return
+        page: 1-based page of results to fetch
         
     Returns:
         Dictionary containing the API response or None if error
@@ -90,10 +154,9 @@ def fetch_aws_ai_news(api_key: str, num_results: int = SEARCH_RESULTS) -> Option
     url = "https://www.searchapi.io/api/v1/search"
     params = {
         "engine": "google_news",
-        "q": "aws ai -site:amazon.com -site:wsj.com -site:bloomberg.com -site:youtube.com, -site:investors.com -site:reuters.com -site:crn.com",
-        # "q": "aws ai -site:amazon.com -site:youtube.com",
+        "q": SEARCH_QUERY,
         "time_period": "last_week",
-        "num": num_results,
+        "page": page,
         "api_key": api_key
     }
     
@@ -102,7 +165,9 @@ def fetch_aws_ai_news(api_key: str, num_results: int = SEARCH_RESULTS) -> Option
         response.raise_for_status()
         return response.json()
     except requests.exceptions.RequestException as e:
-        print(f"Error fetching news: {e}")
+        # requests puts the full URL in the message, and the key is a query
+        # parameter, so logging the exception verbatim published the key.
+        print(f"Error fetching news: {redact(str(e), api_key)}")
         return None
     except json.JSONDecodeError as e:
         print(f"Error parsing JSON response: {e}")
@@ -242,27 +307,53 @@ def get_news_articles() -> List[Dict]:
     api_key = SEARCH_API_KEY
     
     if not api_key:
-        print("Warning: SEARCH_API_KEY environment variable not set. Using fallback introduction.")
+        print("SEARCH_API_KEY is not set, so the introduction cannot be built")
         return []
     
-    # Fetch the news data
-    data = fetch_aws_ai_news(api_key)
-    
-    if not data or "organic_results" not in data:
-        print("No news results found. Using fallback introduction.")
+    # Collect candidates across pages, keeping search order, until there are
+    # enough to absorb the downloads that fail.
+    candidates = []
+    seen_links = set()
+    skipped = 0
+    for page_num in range(1, SEARCH_PAGES_MAX + 1):
+        data = fetch_aws_ai_news(api_key, page_num)
+        if not data or not data.get("organic_results"):
+            break
+        for result in data["organic_results"]:
+            link = result.get("link")
+            if not link or link in seen_links:
+                continue
+            seen_links.add(link)
+            if is_excluded_source(result.get("source", "")):
+                skipped += 1
+                continue
+            candidates.append(result)
+        if len(candidates) >= CANDIDATE_TARGET:
+            break
+
+    print(f"{len(candidates)} candidates from {page_num} page(s), "
+          f"{skipped} skipped by publisher")
+
+    if not candidates:
+        print("No news results found.")
         return []
     
-    candidates = [r for r in data["organic_results"][:SEARCH_RESULTS] if r.get('link')]
     print(f"Downloading {len(candidates)} candidate articles")
 
     # Fetch concurrently. Serially, one slow host consumed the whole Lambda
     # budget and every agent retry timed out.
-    with ThreadPoolExecutor(max_workers=SEARCH_RESULTS) as pool:
+    with ThreadPoolExecutor(max_workers=SEARCH_FETCH_WORKERS) as pool:
         fetched = list(pool.map(lambda r: fetch_article_html(r['link']), candidates))
 
     downloaded_articles = []
+    excluded = 0
     for result, page in zip(candidates, fetched):
         if not page:
+            continue
+        # Search results only ever carry a google.com redirect link, so the
+        # publisher is not known until the redirects have been followed.
+        if is_excluded_domain(page['url']):
+            excluded += 1
             continue
         article_data = parse_article(page['url'], page['html'])
         if article_data and article_data.get('text'):
@@ -274,7 +365,8 @@ def get_news_articles() -> List[Dict]:
         if len(downloaded_articles) == MAX_ARTICLES:
             break
 
-    print(f"Downloaded {len(downloaded_articles)} of {len(candidates)} articles")
+    print(f"Downloaded {len(downloaded_articles)} of {len(candidates)} articles, "
+          f"{excluded} excluded by domain")
     return downloaded_articles
 
 

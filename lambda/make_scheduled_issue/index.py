@@ -104,6 +104,12 @@ def prepare_agent(client, agent_id):
         logger.error(f"Unexpected error during agent preparation: {e}")
         return False
 
+# Our action group handlers cannot raise, because the agent requires a
+# well-formed response, so they report failure in the text they return.
+ACTION_GROUP_ERROR_PREFIX = "Error occurred while"
+PUBLISH_ACTION_GROUP = "PublishGhostPostActionGroup"
+
+
 def invoke_agent(client, agent_id, alias_id, prompt, session_id):
     """Invoke the Bedrock agent and handle streaming response"""
     
@@ -127,6 +133,9 @@ def invoke_agent(client, agent_id, alias_id, prompt, session_id):
         )
         
         completion = ""
+        published = False
+        failures = []
+        action_group = None
         logger.info("Newsletter generation started...")
         
         for event in response.get("completion"):
@@ -142,10 +151,33 @@ def invoke_agent(client, agent_id, alias_id, prompt, session_id):
                 trace = trace_event['trace']
                 for key, value in trace.items():
                     logger.info("%s: %s", key, value)
+
+                # Read the outcome from the trace, not from the agent's prose.
+                # Action group input and output arrive as a pair, so the name
+                # from the input names the output that follows it.
+                orchestration = trace.get('orchestrationTrace', {})
+                invocation = orchestration.get('invocationInput', {}).get(
+                    'actionGroupInvocationInput'
+                )
+                if invocation:
+                    action_group = invocation.get('actionGroupName')
+                output = orchestration.get('observation', {}).get(
+                    'actionGroupInvocationOutput'
+                )
+                if output is not None:
+                    text = output.get('text', '') or ''
+                    if text.startswith(ACTION_GROUP_ERROR_PREFIX):
+                        failures.append(f"{action_group}: {text}")
+                    elif action_group == PUBLISH_ACTION_GROUP:
+                        published = True
         
         logger.info(f"Newsletter generation completed. Total length: {len(completion)} characters")
         
-        return completion
+        return {
+            "completion": completion,
+            "published": published,
+            "failures": failures,
+        }
         
     except ClientError as e:
         logger.error(f"Client error: {str(e)}")
@@ -188,10 +220,23 @@ def handler(event, context):
         # Generate newsletter
         result = invoke_agent(client, AGENT_ID, ALIAS_ID, "Generate a newsletter", session_id)
 
-        if not result:
+        if not result or not result.get("completion"):
             logger.error("Failed to generate newsletter")
             raise RuntimeError(
                 f"Failed to generate newsletter (session_id={session_id})"
+            )
+
+        for failure in result["failures"]:
+            logger.error("Action group failed: %s", failure)
+
+        # A final answer is not proof of an issue. The agent returns a
+        # well-formed answer when a section fails and nothing is published, so
+        # the run is only a success if the publish step actually ran.
+        if not result["published"]:
+            reported = "; ".join(result["failures"]) or "none reported"
+            raise RuntimeError(
+                f"Agent finished without publishing the newsletter "
+                f"(session_id={session_id}); action group failures: {reported}"
             )
 
         logger.info("Newsletter generated successfully!")
@@ -200,7 +245,7 @@ def handler(event, context):
             'body': json.dumps({
                 'message': 'Newsletter generated successfully',
                 'session_id': session_id,
-                'content_length': len(result),
+                'content_length': len(result["completion"]),
                 'timestamp': datetime.now(timezone.utc).isoformat()
             })
         }
